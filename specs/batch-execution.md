@@ -5,9 +5,10 @@ Python 3.9 ou ultérieur et les primitives Linux du runner direct. Le runner
 transmet les prompts sur stdin et utilise sa configuration Codex habituelle
 pour le transport, l’authentification et les permissions.
 
-Le manifeste et l’état n’acceptent que la version 2. Les commandes refusent
-les manifestes et états v1 avec un diagnostic explicite et le code 2. Les
-anciens fichiers restent en place, sans migration.
+Le manifeste et l’état exigent la version 3. La version de l’état est portée
+par son champ `manifest.version`. Les commandes refusent les versions 1 et 2
+avec un diagnostic explicite et le code 2. Les fichiers existants restent
+intacts, sans migration ni suppression.
 
 ## Interface de commande
 
@@ -49,11 +50,13 @@ au batch interrompt le processus sans code choisi ni finalisation par le CLI.
 ## Manifeste et admission
 
 Le manifeste est un fichier régulier UTF-8 d’au plus 16 Mio. Son objet JSON
-contient `version: 2`, un tableau non vide `tasks` et un
+contient `version: 3`, un tableau non vide `tasks` et un
 `max_parallel` facultatif, entier positif par défaut égal à 1. Chaque
 tâche contient `id`, `project`, exactement un des champs `prompt` et
-`prompt_file` et éventuellement `depends_on`. Cette liste vide par défaut
-contient des identifiants distincts de tâches du même manifeste. L’ordre du
+`prompt_file`, et peut définir `depends_on` et `repositories`. La liste
+`depends_on`, vide par défaut, contient des identifiants distincts de tâches
+du même manifeste. La liste `repositories`, vide par défaut, contient les
+noms uniques des liens vers les dépôts externes sélectionnés. L’ordre du
 tableau fixe le rang et peut inclure des références vers des tâches de rang
 supérieur.
 
@@ -64,22 +67,27 @@ et sans NUL. Un `prompt_file` doit être un fichier régulier UTF-8 d’au plus
 sont refusés avant publication. Les chemins relatifs restent relatifs au répertoire du chemin
 fourni pour le manifeste, même si ce chemin est un lien symbolique. Le
 snapshot contient les prompts inline, les chemins canoniques, les dépendances
-et les ressources par projet. Les changements ultérieurs du manifeste et
-des fichiers de prompt sont sans effet sur le snapshot. Le snapshot sérialisé complet est limité à 16 Mio. Le runner vérifie la
-configuration et l’identité des ressources avant l’exécution de chaque
-tâche. La reprise vérifie aussi l’ensemble des ressources avant de reprendre
+et la liste triée `repositories` de chaque tâche. L’objet `resources` est
+indexé par identifiant de tâche. Pour chaque tâche, `bindings` associe les
+noms sélectionnés à leurs racines canoniques, et `roots` contient le mode
+effectif et l’identité de chaque racine, dont le projet principal. Les
+changements ultérieurs du manifeste et des fichiers de prompt sont sans
+effet sur le snapshot. Le snapshot sérialisé complet est limité à 16 Mio.
+Le runner vérifie les associations, modes et identités avant l’exécution
+de chaque tâche. La reprise vérifie aussi l’ensemble des ressources avant de reprendre
 un batch avec des tâches en attente. Une dérive constatée par un superviseur
 après l’intention produit un échec d’infrastructure, avant tout lancement
 Codex de cette tâche.
 
 ## Ressources communes aux lanceurs
 
-Le projet principal est RW. Le runner prend en compte tous les liens
-symboliques des deux répertoires `~/.codex-starter-kit-repos-ro/` et
-`~/.codex-starter-kit-repos-rw/`. Deux liens vers le même chemin canonique
-désignent une seule ressource. RO prime entre déclarations externes. Une
-déclaration RO du projet principal ou un lien invalide fait échouer
-l’admission. Les ressources des batches doivent rester hors des arbres de
+Le projet principal est RW. Le runner résout les noms sélectionnés dans
+`~/.codex-starter-kit-repos-ro/` et `~/.codex-starter-kit-repos-rw/`.
+Une sélection vide réserve uniquement le projet principal. Deux liens vers
+le même chemin canonique désignent une seule ressource. Une déclaration RO
+s’applique à la racine même si elle utilise un autre nom. Un nom sélectionné
+manquant, ambigu ou associé à un lien invalide fait échouer l’admission,
+tout comme une déclaration RO du projet principal. Les ressources des batches doivent rester hors des arbres de
 contrôle du batch et des verrous projet.
 
 L’admission utilise des flock non bloquants, pris dans l’ordre des chemins

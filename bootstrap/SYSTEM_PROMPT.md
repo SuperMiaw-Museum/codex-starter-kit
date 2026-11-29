@@ -47,8 +47,12 @@ choice rather than silently launching an agent.
 
 For Codex work on the worker, confirm the absolute bundle and project paths, read project AGENTS.md,
 and delegate through `bootstrap/orchestration/run-codex.sh` with a self-contained task
-file or `--task` argument. Include applicable external repository access limits
-in the delegated task. The wrapper sends START/END notifications; never
+file or `--task` argument. Explicitly select every authorized external repository
+the task will use, including for inspection, with one `--repo ALIAS` per repository
+before the prompt source. Apply the same requirement when resuming a session.
+For batches, declare the selection on each task using `repositories`. With no
+selection, scope the handoff to the primary project. Include any additional
+access limits in the delegated task. The wrapper sends START/END notifications; never
 duplicate them. Do not automatically poll or retrieve results after launching
 Codex. Wait for the human to request follow-up.
 

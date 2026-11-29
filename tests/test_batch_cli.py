@@ -20,9 +20,12 @@ import json, os, sys, time
 if '--help' in sys.argv:
     print(' --json ')
     raise SystemExit(0)
-prompt = sys.stdin.read().strip()
+body, separator, scope = sys.stdin.read().partition('Repository access for this mission (canonical paths and modes): ')
+assert separator
+Path('scope').write_text(scope.splitlines()[0])
+prompt = body.strip()
 if any(target.endswith(('.lock', '.active')) for fd in Path('/proc/self/fd').iterdir()
-       if (target := os.path.realpath(fd))) and prompt != 'manual':
+       if (target := os.path.realpath(fd))) and os.environ.get('CODEX_STARTER_KIT_LIVE_INSPECT') != '0':
     raise SystemExit(97)
 if '--json' in sys.argv:
     print(json.dumps({'type': 'thread.started',
@@ -116,17 +119,17 @@ class BatchCliTests(unittest.TestCase):
             'remaining = deadline - time.time()',
             f'remaining = 0 if Path({str(gate)!r}).exists() else 1'))
         codex = self.root / 'codex'
-        test_codex = FAKE_CODEX.replace(
-            "and prompt != 'manual':",
-            "and prompt != 'manual' and os.environ.get('CODEX_STARTER_KIT_LIVE_INSPECT') != '0':")
-        codex.write_text(test_codex.replace("if prompt.startswith('wait'):", f"""
+        codex.write_text(FAKE_CODEX.replace("if prompt.startswith('wait'):", f"""
 if prompt == 'quota' or prompt.startswith('Continue the previous task'):
     if prompt != 'quota':
         assert sys.argv[1:3] == ['exec', 'resume']
         assert sys.argv[-2] == '12345678-1234-1234-1234-123456789abc'
         assert 'partial effects' in prompt
+        assert Path('scope').read_text() == Path('initial-scope').read_text()
         if not {retry_exit}:
             raise SystemExit(0)
+    if prompt == 'quota':
+        Path('initial-scope').write_text(Path('scope').read_text())
     now = int(time.time())
     print(json.dumps(dict(type='turn.failed', error=dict(
         codexErrorInfo='usageLimitExceeded', rate_limits=dict(
@@ -141,13 +144,18 @@ if prompt.startswith('wait'):
     def test_quota_wait_keeps_batch_slot_and_locks_until_same_session_resumes(self):
         gate = self.quota_fixture(0)
         self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
-        child = self.start(('first', 'alias', 'quota'), ('next', 'alias', 'dependent', ['first']))
+        self.link('rw', 'third', self.third)
+        child = self.start(('first', 'alias', dict(prompt='quota', repositories=['third'])),
+                           ('next', 'alias', 'dependent', ['first']))
         self.batch_id(child.stdout.readline())
         waiting = child.stdout.readline()
         while waiting and 'Waiting for Codex' not in waiting:
             waiting = child.stdout.readline()
         self.assertIn('cancel-quota-wait.sh', waiting)
         self.assertEqual(self.manual('alias').returncode, 75)
+        blocked = self.manual('other', 'third')
+        self.assertEqual(blocked.returncode, 75)
+        self.assertIn(str(self.third), blocked.stderr)
         slot, = (self.root / 'locks').glob('*/v2-slot-0')
         with slot.open('rb') as stream:
             with self.assertRaises(BlockingIOError):
@@ -189,10 +197,29 @@ if prompt.startswith('wait'):
             self.assertNotIn('Waiting for Codex', stdout)
             self.assertEqual(stderr.count('START Codex'), 1)
 
+    def test_quota_retry_rejects_a_selected_alias_retarget(self):
+        gate = self.quota_fixture(0)
+        link = self.link('rw', 'selected', self.third)
+        child = self.start(('first', 'project', dict(prompt='quota', repositories=['selected'])))
+        self.batch_id(child.stdout.readline())
+        waiting = child.stdout.readline()
+        while waiting and 'Waiting for Codex' not in waiting:
+            waiting = child.stdout.readline()
+        self.assertIn('Waiting for Codex', waiting)
+        link.unlink()
+        link.symlink_to(self.other)
+        gate.touch()
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 19, (stdout, stderr))
+        self.assertIn('Repository resources changed before quota recovery', stderr)
+        self.assertEqual((self.project / 'order').read_text(), 'quota\n')
+
     @unittest.skipUnless(shutil.which('tmux'), 'tmux unavailable')
     def test_quota_wait_is_visible_and_resumes_in_the_live_pane(self):
         gate = self.quota_fixture(0)
-        command = [str(self.orchestration / 'run-codex.sh'), str(self.project), '--task', 'quota']
+        self.link('ro', 'extra', self.third)
+        command = [str(self.orchestration / 'run-codex.sh'), str(self.project),
+                   '--repo', 'extra', '--task', 'quota']
         child = subprocess.Popen(command, env=self.env, text=True,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.clean_child, child)
@@ -226,12 +253,17 @@ if prompt.startswith('wait'):
 """, 1))
         prompt = self.root / 'prompt.txt'
         prompt.write_text('second')
-        manifest = self.manifest(('first', 'alias', 'first'),
-                                 ('second', 'alias', {'prompt_file': 'prompt.txt'}, ['first']))
+        alpha = self.link('rw', 'alpha', self.other)
+        beta = self.link('rw', 'beta', self.third)
+        manifest = self.manifest(
+            ('first', 'alias', 'first'),
+            ('second', 'alias', {'prompt_file': 'prompt.txt', 'repositories': ['beta', 'alpha']}, ['first']))
         child = self.batch('run', manifest, background=True)
         batch_id = self.batch_id(child.stdout.readline())
         self.wait_for(self.store / batch_id / 'between')
         self.assertEqual(self.manual('alias').returncode, 75)
+        self.assertEqual(self.manual('other').returncode, 75)
+        self.assertEqual(json.loads((self.project / 'scope').read_text()), {})
         self.assertEqual(self.batch('run', manifest).returncode, 75)
         child.send_signal(signal.SIGTERM)
         stdout, stderr = child.communicate(timeout=10)
@@ -240,12 +272,41 @@ if prompt.startswith('wait'):
         self.assertEqual(stdout.count('END Codex'), 1)
         prompt.write_text('changed')
         manifest.unlink()
+        state_path = self.store / batch_id / 'state.json'
+        original = state_path.read_bytes()
+        state = json.loads(original)
+        self.assertEqual([task['repositories'] for task in state['manifest']['tasks']],
+                         [[], ['alpha', 'beta']])
+        self.assertEqual(state['resources']['second']['bindings'],
+                         {'alpha': str(self.other), 'beta': str(self.third)})
+        # Swapping aliases preserves the root/mode union but changes the bindings.
+        alpha.unlink()
+        beta.unlink()
+        alpha.symlink_to(self.third)
+        beta.symlink_to(self.other)
+        self.assertEqual(self.batch('resume', batch_id).returncode, 2)
+        alpha.unlink()
+        beta.unlink()
+        alpha.symlink_to(self.other)
+        beta.symlink_to(self.third)
+        self.third.rename(self.root / 'former-third')
+        self.third.mkdir()
+        self.assertEqual(self.batch('resume', batch_id).returncode, 2)
+        self.third.rmdir()
+        (self.root / 'former-third').rename(self.third)
+        readonly = self.link('ro', 'ceiling', self.third)
+        self.assertEqual(self.batch('resume', batch_id).returncode, 2)
+        readonly.unlink()
+        self.link('ro', 'unrelated-change', self.root / 'missing')
         resumed = self.batch('resume', batch_id)
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(resumed.stderr.count('START Codex'), 1)
         self.assertEqual(resumed.stdout.count('END Codex'), 1)
         self.assertEqual(self.batch('resume', batch_id).returncode, 0)
         self.assertEqual((self.project / 'order').read_text(), 'first\nsecond\n')
+        self.assertEqual(json.loads((self.project / 'scope').read_text()),
+                         {str(self.other): 'rw', str(self.third): 'rw'})
+        self.assertEqual(state_path.read_bytes(), original)
         self.assertEqual(self.manual('alias').returncode, 0)
 
     def test_kill_after_codex_exit_but_before_receipt_does_not_replay(self):
@@ -277,7 +338,7 @@ if prompt.startswith('wait'):
 
     def manifest(self, *tasks, parallel=2, name='manifest'):
         path = self.root / (name + '.json')
-        path.write_text(json.dumps(dict(version=2, max_parallel=parallel, tasks=[
+        path.write_text(json.dumps(dict(version=3, max_parallel=parallel, tasks=[
             dict(id=task_id, project=project, **({'depends_on': deps} if deps else {}),
                  **(prompt if isinstance(prompt, dict) else {'prompt': prompt}))
             for task_id, project, prompt, *deps_list in tasks
@@ -295,8 +356,9 @@ if prompt.startswith('wait'):
             for marker in directory.glob('wait*.supervisor'):
                 marker.with_suffix('.release').touch()
 
-    def manual(self, project):
-        return subprocess.run([str(self.orchestration / 'run-codex.sh'), str(project),
+    def manual(self, project, *aliases):
+        options = [arg for alias in aliases for arg in ('--repo', alias)]
+        return subprocess.run([str(self.orchestration / 'run-codex.sh'), str(project), *options,
                                '--task', 'manual'], cwd=self.root,
                               env=dict(self.env, CODEX_STARTER_KIT_LIVE_INSPECT='0'),
                               capture_output=True, text=True, timeout=10)
@@ -313,33 +375,69 @@ if prompt.startswith('wait'):
         link.symlink_to(target)
         return link
 
-    def test_v1_manifest_and_existing_state_are_rejected_without_mutation(self):
-        legacy = dict(version=1, project=str(self.project), tasks=[dict(id='a', prompt='never')])
-        path = self.root / 'legacy.json'
-        path.write_text(json.dumps(legacy))
-        result = self.batch('run', path)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('Unsupported batch manifest version 1', result.stderr)
-        self.assertFalse(self.store.exists())
+    def test_old_batch_formats_are_rejected_without_mutation(self):
+        project = str(self.project)
+        task = dict(id='a', project=project, prompt='never', depends_on=[])
+        identity = [[info.st_dev, info.st_ino]
+                    for info in (path.stat() for path in (self.project, *self.project.parents))]
+        roots = {project: dict(mode='rw', identity=identity)}
+        cases = (
+            (dict(version=1, project=project, tasks=[dict(id='a', prompt='never')]), {}),
+            (dict(version=2, max_parallel=1, tasks=[task]), {project: roots}),
+            (dict(version=2, max_parallel=1, tasks=[dict(task, repositories=[])]),
+             {'a': dict(roots=roots, bindings={})}),
+        )
+        for index, (manifest, resources) in enumerate(cases):
+            with self.subTest(manifest=manifest):
+                path = self.root / 'old.json'
+                path.write_text(json.dumps(manifest))
+                batch_ids = list(self.store.iterdir()) if self.store.exists() else []
+                result = self.batch('run', path)
+                self.assertEqual(result.returncode, 2)
+                version = manifest['version']
+                self.assertIn(f'Unsupported batch manifest version {version}; only version 3',
+                              result.stderr)
+                self.assertEqual(list(self.store.iterdir()) if self.store.exists() else [], batch_ids)
 
-        batch_id = 'a' * 32
-        directory = self.store / batch_id
-        self.store.mkdir(mode=0o700)
-        directory.mkdir(mode=0o700)
-        files = {'state.json': dict(batch_id=batch_id, manifest=legacy, started=1),
-                 f'{batch_id}-1.json.started': dict(version=1, attempt_id=f'{batch_id}-1',
-                                                     project=str(self.project))}
-        for name, payload in files.items():
-            path = directory / name
-            path.write_text(json.dumps(payload))
-            path.chmod(0o600)
-        for command in ('status', 'resume'):
-            result = self.batch(command, batch_id)
-            self.assertEqual(result.returncode, 2)
-            self.assertIn('Unsupported batch state version 1', result.stderr)
-            self.assertEqual({path.name: json.loads(path.read_text()) for path in directory.iterdir()},
-                             files)
+                batch_id = f'{index:032x}'
+                directory = self.store / batch_id
+                self.store.mkdir(mode=0o700, exist_ok=True)
+                directory.mkdir(mode=0o700)
+                state = dict(batch_id=batch_id, manifest=manifest, resources=resources)
+                files = {'state.json': json.dumps(state).encode(),
+                         f'{batch_id}-1.json.started': b'{"attempt": "preserve this record"}\n'}
+                for name, data in files.items():
+                    record = directory / name
+                    record.write_bytes(data)
+                    record.chmod(0o600)
+                for command in ('status', 'resume'):
+                    result = self.batch(command, batch_id)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f'Unsupported batch state version {version}; only version 3',
+                                  result.stderr)
+                    self.assertEqual({record.name: record.read_bytes()
+                                      for record in directory.iterdir()}, files)
         self.assertFalse((self.project / 'order').exists())
+
+    def test_invalid_selectors_and_duplicate_configured_basenames(self):
+        self.link('rw', 'both', self.other)
+        readonly = self.link('ro', 'both', self.third)
+        for aliases in (('both',), ('../other',), ('both', 'both'), ('missing',)):
+            with self.subTest(aliases=aliases):
+                self.assertEqual(self.manual('project', *aliases).returncode, 2)
+        readonly.unlink()
+        readonly.symlink_to(self.other)
+        result = self.manual('project', 'both')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.project / 'scope').read_text()), {str(self.other): 'ro'})
+        result = subprocess.run(
+            [self.orchestration / 'run-codex.sh', self.project, '--resume',
+             '12345678-1234-1234-1234-123456789abc', '--repo', 'both', '--task', '--repo'],
+            cwd=self.root, env=dict(self.env, CODEX_STARTER_KIT_LIVE_INSPECT='0'),
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.project / 'order').read_text().endswith('--repo\n'))
+        self.assertEqual(json.loads((self.project / 'scope').read_text()), {str(self.other): 'ro'})
 
     def test_invalid_graphs_and_limits_are_rejected_before_publication(self):
         graphs = [
@@ -409,32 +507,46 @@ if prompt.startswith('wait'):
     def test_shared_external_and_writer_contention(self):
         repository = self.root / 'z-external'
         repository.mkdir()
-        writable = self.link('rw', 'first', repository)
+        self.link('rw', 'first', repository)
         readonly = self.link('ro', 'alias', repository)
-        child = self.start(('a', 'project', 'wait-first'), ('b', 'other', 'wait-second'))
-        self.wait_for(self.project / 'wait-first.supervisor')
-        self.wait_for(self.other / 'wait-second.supervisor')
-        contrary = self.manual(repository)
-        self.assertEqual(contrary.returncode, 2, contrary.stderr)
+        self.link('ro', 'unrelated-broken', self.root / 'missing')
+        reader = dict(prompt='wait-reader', repositories=['first'])
+        child = self.start(('a', 'project', reader))
+        self.wait_for(self.project / 'wait-reader.supervisor')
+        self.assertEqual(json.loads((self.project / 'scope').read_text()), {str(repository): 'ro'})
+        self.assertEqual(self.manual('other', 'alias').returncode, 0)
+        self.assertEqual(self.manual('third').returncode, 0)
+        self.assertEqual(json.loads((self.third / 'scope').read_text()), {})
+        self.assertEqual(self.manual(repository).returncode, 2)
         readonly.unlink()
-        blocked = self.manual('third')
+        blocked = self.manual('third', 'first')
         self.assertEqual(blocked.returncode, 75, blocked.stderr)
-        contender = self.manifest(('contender', 'third', 'never'), name='contender')
-        self.assertEqual(self.batch('run', contender).returncode, 75)
-        readonly.symlink_to(repository)
+        self.assertIn(str(repository), blocked.stderr)
+        contender = self.manifest(('c', 'third', dict(prompt='never', repositories=['first'])))
+        blocked = self.batch('run', contender)
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn(str(repository), blocked.stderr)
+        self.assertEqual(len(list(self.store.iterdir())), 1)
         self.assertEqual(self.manual('third').returncode, 0)
         self.release_waits()
-        self.assertEqual(child.communicate(timeout=10)[1].count('START Codex'), 2)
+        child.communicate(timeout=10)
         self.assertEqual(child.returncode, 0)
-        readonly.unlink()
-        writer = self.start(('a', 'project', 'wait-writer'), ('b', 'other', 'second'))
+
+        writer = self.start(('a', 'project', dict(prompt='wait-writer', repositories=['first'])),
+                            ('b', 'other', 'independent'))
         self.wait_for(self.project / 'wait-writer.supervisor')
-        self.assertEqual((self.other / 'order').read_text(), 'wait-second\n')
-        self.assertEqual(self.manual('third').returncode, 75)
+        self.wait_for(self.other / 'order', 'independent')
+        self.assertEqual(json.loads((self.project / 'scope').read_text()), {str(repository): 'rw'})
+        blocked = self.manual('third', 'first')
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn(str(repository), blocked.stderr)
+        readonly.symlink_to(repository)
+        blocked = self.manual('third', 'alias')
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn(str(repository), blocked.stderr)
         self.release_waits()
         writer.communicate(timeout=10)
         self.assertEqual(writer.returncode, 0)
-        writable.unlink()
 
     def test_nested_worktree_and_resource_drift(self):
         nested = self.project / 'nested'
@@ -446,10 +558,15 @@ if prompt.startswith('wait'):
         rejected = self.batch('run', self.manifest(('a', 'other', 'x')))
         self.assertEqual(rejected.returncode, 2, rejected.stderr)
         (self.other / '.git').unlink()
-        child = self.start(('a', 'project', 'wait-first'), ('b', 'other', 'never', ['a']))
+        link = self.link('ro', 'third', self.third)
+        child = self.start(('a', 'project', 'wait-first'),
+                           ('b', 'other', dict(prompt='never', repositories=['third']), ['a']))
         self.wait_for(self.project / 'wait-first.supervisor')
-        self.assertEqual(self.manual(nested).returncode, 75)
-        self.link('ro', 'third', self.third)
+        blocked = self.manual(nested)
+        self.assertEqual(blocked.returncode, 75)
+        self.assertIn(str(self.project), blocked.stderr)
+        link.unlink()
+        link.symlink_to(self.root / 'missing')
         self.release_waits()
         stdout, stderr = child.communicate(timeout=10)
         self.assertEqual(child.returncode, 2, stderr)
@@ -513,7 +630,8 @@ if prompt.startswith('wait'):
         external = self.root / 'external'
         external.mkdir()
         link = self.link('ro', 'external', external)
-        child = self.start(('a', 'project', 'wait-first'), ('b', 'other', 'never', ['a']))
+        child = self.start(('a', 'project', dict(prompt='wait-first', repositories=['external'])),
+                           ('b', 'other', 'never', ['a']))
         marker = self.project / 'wait-first.supervisor'
         self.wait_for(marker)
         batch_id, = os.listdir(self.store)
@@ -526,7 +644,8 @@ if prompt.startswith('wait'):
         row = self.report(batch_id)['tasks'][0]
         self.assertEqual(row['status'], 'unknown')
         self.assertIn('session_id', row)
-        self.assertEqual(self.manual('third').returncode, 76)
+        self.assertEqual(self.manual('third').returncode, 0)
+        self.assertEqual(self.manual('third', 'external').returncode, 76)
         link.unlink()
         self.assertEqual(self.manual(external).returncode, 76)
         self.assertFalse((self.other / 'order').exists())

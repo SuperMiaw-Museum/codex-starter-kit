@@ -32,7 +32,10 @@ def require_verified_execution_profile():
 
 
 def canonical_project(path):
-    project = Path(path).resolve(strict=True)
+    try:
+        project = Path(path).resolve(strict=True)
+    except RuntimeError as error:
+        raise ValueError(f'Invalid project symlink: {path}') from error
     if not project.is_dir():
         raise ValueError('Project directory must exist')
     return project
@@ -74,7 +77,7 @@ def check_file(info, *, single_link=True):
 
 
 @contextmanager
-def flock_file(directory, name, mode=fcntl.LOCK_EX):
+def flock_file(directory, name, mode=fcntl.LOCK_EX, *, resource=None):
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
@@ -91,7 +94,7 @@ def flock_file(directory, name, mode=fcntl.LOCK_EX):
         except OSError as error:
             if error.errno not in (errno.EACCES, errno.EAGAIN):
                 raise
-            raise ProjectBusy from error
+            raise ProjectBusy(resource or name) from error
         yield fd
     finally:
         # LOCK_UN would also release the lock for inherited copies.
@@ -229,29 +232,65 @@ def checked_root(path):
     return project
 
 
-def task_resources(project):
-    """Snapshot all configured links, using RO for duplicate external aliases."""
+def repository_selection(aliases):
+    if (not isinstance(aliases, list)
+            or any(not isinstance(alias, str) or alias in ('', '.', '..')
+                   or '/' in alias or any(ord(char) < 32 or ord(char) == 127 for char in alias)
+                   for alias in aliases)
+            or len(set(aliases)) != len(aliases)):
+        raise ValueError('repositories must contain unique repository basenames')
+    return sorted(aliases)
+
+
+def repository_directory(mode):
+    directory = Path.home() / f'.codex-starter-kit-repos-{mode}'
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f'Expected a repository configuration directory: {directory}')
+    return directory
+
+
+def task_snapshot(project, repositories):
+    """Resolve selected bindings and capture effective modes and root identities."""
     project = checked_root(project)
     modes = {project: 'rw'}
-    for mode in ('rw', 'ro'):
-        directory = Path.home() / f'.codex-starter-kit-repos-{mode}'
-        try:
-            info = directory.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f'Expected a repository configuration directory: {directory}')
-        for link in directory.iterdir():
-            if not link.is_symlink():
+    directories = {mode: repository_directory(mode) for mode in ('rw', 'ro')}
+    bindings = {}
+    for alias in repositories:
+        matches = {}
+        for mode, directory in directories.items():
+            if directory is None:
                 continue
-            external = checked_root(link)
-            if external == project and mode == 'ro':
-                raise ValueError(f'Main project is configured read-only: {project}')
-            modes[external] = mode
+            link = directory / alias
+            if os.path.lexists(link):
+                if not link.is_symlink():
+                    raise ValueError(f'Expected a repository symlink: {link}')
+                matches[mode] = checked_root(link)
+        if len(set(matches.values())) != 1:
+            raise ValueError(f'Missing or ambiguous repository alias: {alias}')
+        root = next(iter(matches.values()))
+        modes[root] = 'ro' if 'ro' in matches else modes.get(root, 'rw')
+        bindings[alias] = str(root)
+    readonly = directories['ro']
+    if readonly is not None:
+        for link in readonly.iterdir():
+            if link.is_symlink():
+                try:
+                    root = link.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if root in modes:
+                    modes[root] = 'ro'
+
+    if modes[project] == 'ro':
+        raise ValueError(f'Main project is configured read-only: {project}')
     resources = {str(root): {'mode': mode, 'identity': root_identity(root)}
                  for root, mode in sorted(modes.items())}
     validate_roots(resources)
-    return resources
+    return {'roots': resources, 'bindings': bindings}
 
 
 def overlaps(first, first_identity, second, second_identity):
@@ -388,12 +427,12 @@ def reserve_resources(resources):
                     if path == other:
                         if identity != info['identity']:
                             check_resource_fences(directory, key(other), names)
-                            with exclusive(directory, key(other) + '.lock'):
+                            with exclusive(directory, key(other) + '.lock', resource=other):
                                 os.unlink(key(other) + '.root', dir_fd=directory)
                             names.remove(key(other) + '.root')
                         continue
                     if overlaps(path, info['identity'], other, identity):
-                        with exclusive(directory, key(other) + '.lock'):
+                        with exclusive(directory, key(other) + '.lock', resource=other):
                             check_resource_fences(directory, key(other), names)
             fds = {}
             for name, info in sorted(resources.items()):
@@ -401,12 +440,12 @@ def reserve_resources(resources):
                 resource_key = key(path)
                 shared = info['mode'] == 'ro'
                 fds[name] = held.enter_context(flock_file(
-                    directory, resource_key + '.lock', fcntl.LOCK_SH if shared else fcntl.LOCK_EX))
+                    directory, resource_key + '.lock', fcntl.LOCK_SH if shared else fcntl.LOCK_EX, resource=path))
                 record = resource_key + '.root'
                 if record not in names:
                     publish(directory, record, json.dumps([name, info['identity']]).encode())
                 if not shared:
-                    with exclusive(directory, resource_key + '.active'):
+                    with exclusive(directory, resource_key + '.active', resource=path):
                         check_resource_fences(directory, resource_key, names)
                 else:
                     check_resource_fences(directory, resource_key, names, shared=True)
@@ -427,7 +466,7 @@ def project_execution(project, reservation_fd=None, *, resources=None, resource_
     """Verify a borrowed reservation or acquire a complete direct reservation."""
     name = str(canonical_project(project))
     if resources is None:
-        resources = task_resources(project)
+        resources = task_snapshot(project, [])['roots']
     if reservation_fd is None and resource_fds is None:
         with reserve_resources(resources) as fds:
             with project_execution(project, resources=resources, resource_fds=fds) as locks:
@@ -449,7 +488,8 @@ def project_execution(project, reservation_fd=None, *, resources=None, resource_
             check_reservation(resource_fds[resource], directory, resource_key + '.lock',
                               writable=reserved == 'rw')
             if not shared:
-                execution_fds.append(active.enter_context(exclusive(directory, resource_key + '.active')))
+                execution_fds.append(active.enter_context(exclusive(
+                    directory, resource_key + '.active', resource=resource)))
             check_resource_fences(directory, resource_key, names, shared=shared)
         yield tuple(resource_fds[resource] for resource in resources) + tuple(execution_fds)
 

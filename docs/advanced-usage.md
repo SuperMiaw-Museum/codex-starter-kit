@@ -9,9 +9,35 @@ To make cloned Git repositories available to the agent, create symlinks under th
 - `~/.codex-starter-kit-repos-ro/`: repositories for inspection only.
 - `~/.codex-starter-kit-repos-rw/`: repositories for inspection and scoped editing.
 
-A repository linked in both is treated as read-only; the agent reports the conflict. The kit does not create these directories or links. This convention guides agent behavior but **does not enforce filesystem permissions** or replace network isolation. Git and destructive-operation safeguards still apply. See the [repository access instructions](../bootstrap/skills/REPOSITORIES.md) for details.
+Use the symlink basename as the alias. An RO link takes precedence for the
+same canonical root even if the RW link has a different basename. The runner
+reserves the selected roots and includes their canonical paths and modes in
+the task instructions. These reservations and instructions are cooperative.
+The runner environment controls filesystem permissions. Git and destructive-operation
+safeguards still apply. See the [repository access instructions](../bootstrap/skills/REPOSITORIES.md).
+
+Select every external repository the handoff needs, including for inspection.
+Repeat `--repo ALIAS` after the project path and before the task file,
+`--task-file` or `--task`. With no selectors, the reservation and task scope
+cover only the primary project. This example uses the configured `schemas`
+and `shared-types` aliases.
+
+```bash
+./bootstrap/orchestration/run-codex.sh /absolute/project \
+  --repo schemas --repo shared-types \
+  --task "Check the project against the schemas and shared types. Do not edit files."
+```
+
+A `BUSY` diagnostic (exit 75) identifies the conflicting canonical root or
+coordination scope.
 
 **Recommendation:** Prefer public repositories cloned without credentials, so the agent can inspect and edit files locally without being able to push changes. If remote write access is necessary, use narrowly scoped credentials restricted to the intended repositories. Keep Git push and publication operations on your trusted machine whenever possible.
+
+## Batch tasks
+
+Use manifest version 3 and declare `repositories` separately on each task
+that uses external repositories. Omit the field or use an empty array for
+a primary-only task. See the [batch manifest example and commands](../bootstrap/skills/BATCH.md).
 
 ## Dedicated playground VM
 
@@ -70,6 +96,15 @@ Ask ChatGPT to continue a previous Codex task and provide the session ID from
 the END notification.
 
 The session must already exist locally. An invalid or unavailable session fails rather than silently starting a new one. Omit `--resume` to start a fresh session.
+
+Select the external repositories needed for the new task again. Replace the
+example UUID with the session ID from the END notification.
+
+```bash
+./bootstrap/orchestration/run-codex.sh /absolute/project \
+  --resume 01234567-89ab-cdef-0123-456789abcdef \
+  --repo schemas --task "Continue reviewing the schema integration."
+```
 
 ## Cancel automatic quota retries
 

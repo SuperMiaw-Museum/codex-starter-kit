@@ -30,7 +30,8 @@ SIGNAL_GRACE = 0.75
 CAPTURE_GRACE = 2
 DESCENDANT_GRACE = 3
 HANDLED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-USAGE = 'Usage: run-codex.sh PROJECT_DIR [--resume SESSION_ID] (TASK_FILE | --task-file TASK_FILE | --task "instructions")'
+USAGE = ('Usage: run-codex.sh PROJECT_DIR [--resume SESSION_ID] [--repo ALIAS ...] '
+         '(TASK_FILE | --task-file TASK_FILE | --task "instructions")')
 
 
 def task_input(args):
@@ -38,12 +39,22 @@ def task_input(args):
         raise ValueError(USAGE)
     project, *args = args
     resume = None
-    if args[:1] == ['--resume']:
+    repositories = []
+    while args and args[0] in ('--resume', '--repo'):
+        option = args[0]
+        # A lone --repo remains a positional task filename.
+        if option == '--repo' and len(args) == 1:
+            break
         if len(args) < 3:
             raise ValueError(USAGE)
-        resume = args[1]
-        if not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', resume):
-            raise ValueError('Session ID must be a UUID')
+        value = args[1]
+        if option == '--repo':
+            repositories.append(value)
+        else:
+            if resume is not None or not re.fullmatch(
+                    r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value):
+                raise ValueError('Expected one valid resume session UUID')
+            resume = value
         args = args[2:]
     if len(args) == 2 and args[0] == '--task':
         prompt = os.fsencode(args[1])
@@ -64,7 +75,8 @@ def task_input(args):
     if not body:
         raise ValueError('Task must not be empty')
     project = project_lock.canonical_project(project or '.')
-    return task_from_prompt(project, resume, body, prompt)
+    return (task_from_prompt(project, resume, body, prompt),
+            project_lock.repository_selection(repositories))
 
 
 def task_from_prompt(project, resume, body, prompt):
@@ -322,10 +334,31 @@ def execute(command, project, env, task_file, metadata, cancelled, session_file=
                 pass
 
 
+def repository_scope(project, snapshot):
+    external = {path: record['mode'] for path, record in snapshot['roots'].items()
+                if path != str(project)}
+    return ('\n\nRepository access for this mission (canonical paths and modes): '
+            + json.dumps(external, sort_keys=True)
+            + '\nUse only the primary project and the listed external repositories. '
+              'RO permits inspection only. RW permits edits within the task scope. '
+              'This scope also applies when continuing earlier work.').encode('utf-8')
+
+
+def verify_snapshot(project, snapshot, message):
+    if project_lock.task_snapshot(project, snapshot['bindings']) != snapshot:
+        raise ValueError(message)
+
+
 def execute_with_quota_recovery(command, project, env, task_file, metadata, cancelled,
                                 session_file=None, report_capture_error=capture_error, lock_fds=(),
                                 *, protected=False, session_record=None, token=None, resume=None,
-                                resources=None):
+                                snapshot=None):
+    if snapshot is not None:
+        try:
+            verify_snapshot(project, snapshot, 'Repository resources changed before launch')
+        except (OSError, ValueError) as error:
+            print(f'Codex handoff: {error}', file=sys.stderr)
+            return RunResult('infrastructure_error', 2, stage='launch')
     started = time.time()
     original = execute(command, project, env, task_file, metadata, cancelled,
                        session_file, report_capture_error, lock_fds, protected=protected,
@@ -343,10 +376,12 @@ def execute_with_quota_recovery(command, project, env, task_file, metadata, canc
     retry_command = [*command[:2], 'resume', *flags, session, '-']
 
     def prepare():
-        if resources is not None and project_lock.task_resources(project) != resources:
-            raise ValueError('Project resources changed before quota recovery')
+        if snapshot is not None:
+            verify_snapshot(project, snapshot, 'Repository resources changed before quota recovery')
         with os.fdopen(os.open(continuation, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
             stream.write(quota_recovery.CONTINUATION)
+            if snapshot is not None:
+                stream.write(repository_scope(project, snapshot) + b'\n')
         retry_metadata.touch(mode=0o600, exist_ok=False)
 
     def notify(message, phase, code):
@@ -384,7 +419,7 @@ def execute_with_quota_recovery(command, project, env, task_file, metadata, canc
 
 def pane_worker(directory):
     """Run inside tmux; the outer supervisor owns registry transitions."""
-    command, project, capture, token, resume, resources = json.loads((directory / 'launch.json').read_text())
+    command, project, capture, token, resume, snapshot = json.loads((directory / 'launch.json').read_text())
     enable_subreaper()
     with handled_signals() as received:
         def cancelled():
@@ -406,7 +441,7 @@ def pane_worker(directory):
             code = execute_with_quota_recovery(
                 command, Path(project), os.environ, directory / 'task',
                 directory / 'metadata' if capture else None, cancelled, directory / 'session-id',
-                report_capture_error, token=token, resume=resume, resources=resources).exit_code
+                report_capture_error, token=token, resume=resume, snapshot=snapshot).exit_code
         except OSError as error:
             print(f'Could not launch Codex: {error}', file=sys.stderr, flush=True)
             code = 127
@@ -420,10 +455,10 @@ def pane_worker(directory):
     return code
 
 
-def inspect(tmux, directory, name, project, command, capture, env, cancelled, token, resume, resources):
+def inspect(tmux, directory, name, project, command, capture, env, cancelled, token, resume, snapshot):
     socket = directory / 'socket'
     tmux = [tmux, '-S', str(socket)]
-    (directory / 'launch.json').write_text(json.dumps([command, str(project), capture, token, resume, resources]))
+    (directory / 'launch.json').write_text(json.dumps([command, str(project), capture, token, resume, snapshot]))
     try:
         launched = subprocess.run(
             [*tmux, '-f', '/dev/null', 'new-session', '-d', '-s', name, '-x', '120', '-y', '40',
@@ -470,7 +505,7 @@ def attachment(directory, name):
 
 
 def supervise(project, resume, body, label, full, executable, tmux, cancelled, lock_fds,
-              protected_command=None, *, resources, session_record=None):
+              protected_command=None, *, snapshot, session_record=None):
     env = dict(os.environ)
     env['PATH'] = str(Path(executable).parent) + os.pathsep + env.get('PATH', os.defpath)
     registered_token = None
@@ -496,6 +531,8 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
             task_file = directory / 'task'
             with os.fdopen(os.open(task_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
                 stream.write(body)
+                if protected_command is None:
+                    stream.write(repository_scope(project, snapshot))
                 stream.write(b'\n')
             if cancelled():
                 result = cancelled_result(cancelled())
@@ -510,7 +547,7 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
                 print(f'Task registry: {error}', file=sys.stderr)
             if not cancelled():
                 fenced = True
-                fences.arm(resources)
+                fences.arm(snapshot['roots'])
                 command, capture = ((protected_command, True) if protected_command
                                     else codex_command(executable, project, resume, env, cancelled))
                 metadata = directory / 'metadata' if capture else None
@@ -529,13 +566,13 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
                     if tmux:
                         tmux_started = True
                         code = inspect(tmux, directory, name, project, command, capture, env, cancelled,
-                                       registered_token, resume, resources)
+                                       registered_token, resume, snapshot)
                         result = RunResult('tmux', code)
                     else:
                         result = execute_with_quota_recovery(
                             command, project, env, task_file, metadata, cancelled, lock_fds=lock_fds,
                             protected=protected_command is not None, session_record=session_record,
-                            token=registered_token, resume=resume, resources=resources)
+                            token=registered_token, resume=resume, snapshot=snapshot)
             if cancelled():
                 result = cancelled_result(cancelled(), result.process_exit, capture_failed=result.capture_failed)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -572,7 +609,7 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
 
 
 def run_task(task, reservation_fd, live, cancelled, isolation=None, *, cooperative_batch=False,
-             resources=None, resource_fds=None, reserved_modes=None, session_record=None):
+             repositories=(), snapshot=None, resource_fds=None, reserved_modes=None, session_record=None):
     if cancelled():
         return cancelled_result(cancelled())
     if cooperative_batch and ((reservation_fd is None and resource_fds is None)
@@ -595,16 +632,15 @@ def run_task(task, reservation_fd, live, cancelled, isolation=None, *, cooperati
             print('CODEX_STARTER_KIT_LIVE_INSPECT=1 requires tmux in PATH', file=sys.stderr)
             return RunResult('infrastructure_error', 127, stage='launch')
     try:
-        current_resources = project_lock.task_resources(task[0])
-        if resources is not None and current_resources != resources:
+        current = project_lock.task_snapshot(task[0], repositories)
+        if snapshot is not None and current != snapshot:
             raise ValueError('Repository resources changed since the batch snapshot')
-        resources = current_resources
-        with project_lock.project_execution(task[0], reservation_fd, resources=resources,
+        snapshot = current
+        with project_lock.project_execution(task[0], reservation_fd, resources=snapshot['roots'],
                                             resource_fds=resource_fds,
                                             reserved_modes=reserved_modes) as lock_fds:
             try:
-                if project_lock.task_resources(task[0]) != resources:
-                    raise ValueError('Repository resources changed during admission')
+                verify_snapshot(task[0], snapshot, 'Repository resources changed during admission')
                 enable_subreaper()
                 protected_command = None
                 if isolation is not None:
@@ -614,12 +650,12 @@ def run_task(task, reservation_fd, live, cancelled, isolation=None, *, cooperati
                     protected_command = isolation.command(task[1])
                 return supervise(*task, os.path.abspath(executable), tmux, cancelled,
                                  () if cooperative_batch else lock_fds,
-                                 protected_command, resources=resources, session_record=session_record)
+                                 protected_command, snapshot=snapshot, session_record=session_record)
             except (OSError, ValueError) as error:
                 print(f'Codex handoff: {error}', file=sys.stderr)
                 return RunResult('infrastructure_error', 2, stage='handoff')
-    except project_lock.ProjectBusy:
-        print(f'BUSY: project is already reserved or running: {task[0]}', file=sys.stderr)
+    except project_lock.ProjectBusy as error:
+        print(f'BUSY: already reserved or running: {error}', file=sys.stderr)
         return RunResult('busy', project_lock.BUSY_EXIT)
     except project_lock.ProjectUnknown:
         print(f'UNKNOWN: project fenced after unconfirmed execution: {task[0]}', file=sys.stderr)
@@ -652,7 +688,9 @@ def main(args, *, offline_isolation_factory=None):
                 project_lock.require_verified_execution_profile()
         if offline_isolation_factory is not None and (reservation_fd is None or request is None):
             raise ValueError('Offline fixture requires a reservation and a receipt')
-        task = task_input(args)
+        task, repositories = task_input(args)
+        if offline_isolation_factory is not None and repositories:
+            raise ValueError('Offline isolation supports only the primary project')
         attempt = Attempt(request[0], task[0], request[1], task_id=request[0]) if request else None
         isolation = None
         if offline_isolation_factory is not None:
@@ -669,7 +707,7 @@ def main(args, *, offline_isolation_factory=None):
             except (OSError, ValueError) as error:
                 print(f'Attempt claim: {error}', file=sys.stderr)
                 return 2
-        result = run_task(task, reservation_fd, live, cancelled, isolation)
+        result = run_task(task, reservation_fd, live, cancelled, isolation, repositories=repositories)
         if attempt:
             try:
                 attempt.finish(result)

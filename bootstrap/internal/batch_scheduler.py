@@ -11,7 +11,9 @@ import subprocess
 import sys
 import time
 
-from batch_state import Attempt, TopologicalSorter, sync_directory, union_resources
+from batch_state import (
+    Attempt, TopologicalSorter, sync_directory, union_resources,
+)
 import project_lock
 import run_codex
 
@@ -22,11 +24,10 @@ HOST_CAP = 'CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'
 def snapshot_resources(manifest, check_project):
     resources = {}
     for task in manifest['tasks']:
-        project = task['project']
-        if project not in resources:
-            resources[project] = project_lock.task_resources(project)
-            for path in resources[project]:
-                check_project(Path(path))
+        snapshot = project_lock.task_snapshot(task['project'], task['repositories'])
+        for path in snapshot['roots']:
+            check_project(Path(path))
+        resources[task['id']] = snapshot
     union_resources(resources)
     return resources
 
@@ -114,9 +115,10 @@ def host_policy(directory, cap):
         with project_lock.exclusive(directory, 'resource-admission'):
             for name in project_lock.names_in(directory):
                 if name.startswith('v2-cap-') and name != policy:
-                    with project_lock.exclusive(directory, name):
+                    with project_lock.exclusive(directory, name, resource='batch host parallelism policy'):
                         pass
-            fd = held.enter_context(project_lock.flock_file(directory, policy, fcntl.LOCK_SH))
+            fd = held.enter_context(project_lock.flock_file(
+                directory, policy, fcntl.LOCK_SH, resource='batch host parallelism policy'))
         yield fd
 
 
@@ -208,7 +210,7 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                 while ready and len(active) < limit and not failure and not cancelled():
                     rank = heapq.heappop(ready)
                     task = tasks[rank]
-                    resources = state['resources'][task['project']]
+                    resources = state['resources'][task['id']]['roots']
                     if conflicts(resources, (entry[2] for entry in active.values())):
                         blocked.append(rank)
                         continue
@@ -284,7 +286,8 @@ def worker(directory, state, rank, cap, index, batch_fd, policy_fd, slot_fd, fds
     inputs = run_codex.task_from_prompt(attempt.project, None, prompt, prompt)
     result = run_codex.run_task(
         inputs, None, False, cancelled, cooperative_batch=True,
-        resources=state['resources'][task['project']], resource_fds=dict(zip(sorted(union), fds)),
+        repositories=task['repositories'], snapshot=state['resources'][task['id']],
+        resource_fds=dict(zip(sorted(union), fds)),
         reserved_modes=union, session_record=attempt.claim_path)
     attempt.finish(result)
     return result.exit_code

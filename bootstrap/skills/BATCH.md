@@ -12,19 +12,21 @@ For longer instructions, use `"prompt_file": "prompts/implement.txt"` instead of
 
 Keep each task independently understandable. A later task may rely on files created by an earlier one, but it is not automatically a continuation of the same Codex conversation.
 
-Set `version` to 2 and put `project` on every task. Use `depends_on` for task IDs whose success is required before a task can start. Independent tasks can overlap when their declared resources are compatible and both parallel limits permit it.
+Set `version` to 3 and put `project` on every task. Use `depends_on` for task IDs whose success is required before a task can start. Independent tasks can overlap when their declared resources are compatible and both parallel limits permit it.
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "max_parallel": 2,
   "tasks": [
-    {"id": "generate", "project": "./api", "prompt_file": "prompts/generate.txt"},
+    {"id": "generate", "project": "./api", "prompt_file": "prompts/generate.txt", "repositories": ["schemas"]},
     {"id": "lint", "project": "./frontend", "prompt": "Run the frontend lint checks."},
     {"id": "verify", "project": "./api", "prompt": "Verify the generated output.", "depends_on": ["generate"]}
   ]
 }
 ```
+
+Explicitly list the configured symlink basenames of every authorized external repository a task will use, including for inspection, in its `repositories` array. Tasks with the same primary project may select different repositories. Omit the field or use an empty array for a primary-only task.
 
 The manifest limit and the host setting `CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL` each default to 1. The host setting coordinates batch supervisors under the same account and lock directory. Active batches must use the same host setting. Direct runs and batches share resource locks and fences.
 
@@ -45,7 +47,7 @@ bootstrap/orchestration/batch.sh resume <id>
 
 `status` prints JSON with the overall status and each task's status. It does not start Codex. `resume` checks durable results and continues from confirmed successes. A failed or ambiguous task anywhere in the batch blocks resume.
 
-Batch state is stored under `~/.codex-starter-kit-batches/<id>/`, separately from the project. Do not edit the state files or receipts by hand. Version 1 manifests and states are rejected with exit code 2. Existing files are preserved without migration.
+Batch state is stored under `~/.codex-starter-kit-batches/<id>/`, separately from the project. Do not edit the state files or receipts by hand. Version 1 and 2 manifests and states are rejected with exit code 2. Existing files are preserved without migration or deletion.
 
 ## Failures and recovery
 
@@ -55,7 +57,7 @@ Batch state is stored under `~/.codex-starter-kit-batches/<id>/`, separately fro
 | `pending` | Task has not been started. | Use `resume` if its dependencies succeeded and the batch has no failed or ambiguous attempts. |
 | `failed` | A task ended with a confirmed failure or cancellation. | Inspect the project and output; create a **new manifest** for the remaining work. |
 | `unknown` | An attempt was started, but its outcome cannot be established safely. | Inspect the project, running processes, and receipts before planning a new batch. Never assume the task did nothing. |
-| `BUSY` (exit 75) | A cooperating runner already reserves this project. | Wait for it to finish; do not run competing tasks. |
+| `BUSY` (exit 75) | The diagnostic identifies the conflicting canonical root or coordination scope. | Wait for the competing run to finish. |
 | `UNKNOWN` (exit 76) | The project is fenced or an attempt is inconclusive. | Investigate the running descendants and project state; do not bypass the fence or delete coordination files. |
 
 A batch **stops admitting tasks at the first observed failure**. Active tasks drain and can still publish results. HUP, INT and TERM are forwarded to active supervisors. Failed or ambiguous attempts are never retried automatically. Re-running `resume` is not a way to force a retry. A terminated supervisor may leave an `unknown` attempt, and a forced kill can prevent the usual END notification.
@@ -64,7 +66,7 @@ If a task failed or is unknown, first review its partial edits. When it is safe 
 
 ## Scope and limitations
 
-The batch holds its resource reservation across task boundaries. Each task reserves its main project for writing and includes all configured REPOSITORIES links. Read-only external declarations take precedence over duplicate writable external declarations. Declaring the main project read-only is an admission error. A writable external dependency can prevent otherwise independent tasks from overlapping. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence.
+The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task reserves its primary project for writing and applies the common alias and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected aliases, canonical roots, effective modes, and identities. Resume checks these against the current configuration before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
 
 This is **not a security sandbox**: another terminal, an external Codex launcher, or a process with the same user permissions can still modify the files. Do not run unrelated tasks against the project while its batch is active.
 

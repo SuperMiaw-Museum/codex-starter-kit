@@ -69,7 +69,7 @@ def load_batch(directory):
 def batch_supervisor(directory):
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with project_lock.exclusive(fd, 'supervisor') as batch_fd:
+        with project_lock.exclusive(fd, 'supervisor', resource=f'batch supervisor {directory.name}') as batch_fd:
             yield batch_fd
     finally:
         os.close(fd)
@@ -132,8 +132,8 @@ def main(argv=None):
         load_batch(directory)
         with run_codex.handled_signals() as cancelled:
             return execute_batch(directory, None, cancelled)
-    except project_lock.ProjectBusy:
-        print(f'BUSY: batch or resource is already reserved: {target}', file=sys.stderr)
+    except project_lock.ProjectBusy as error:
+        print(f'BUSY: already reserved or running: {error}', file=sys.stderr)
         return project_lock.BUSY_EXIT
     except project_lock.ProjectUnknown:
         print(f'UNKNOWN: resource fenced after unconfirmed execution: {target}', file=sys.stderr)

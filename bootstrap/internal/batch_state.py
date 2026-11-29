@@ -15,6 +15,7 @@ try:
 except ImportError:
     TopologicalSorter = None
 
+BATCH_FORMAT_VERSION = 3
 MAX_STATE = 16 * 1024 * 1024
 
 
@@ -36,8 +37,9 @@ def read_json(raw):
 
 def require_version(manifest, source):
     version = manifest.get('version') if isinstance(manifest, dict) else None
-    if type(version) is not int or version != 2:
-        raise ValueError(f'Unsupported batch {source} version {version!r}; only version 2 is supported')
+    if type(version) is not int or version != BATCH_FORMAT_VERSION:
+        raise ValueError(f'Unsupported batch {source} version {version!r}; '
+                         f'only version {BATCH_FORMAT_VERSION} is supported')
 
 
 def parse_manifest(raw, base):
@@ -61,7 +63,7 @@ def normalize_manifest(manifest, base, snapshot=False):
     prompt_bytes = 0
     for task in tasks:
         if (not isinstance(task, dict) or not {'id', 'project'} <= task.keys()
-                or task.keys() - {'id', 'project', 'prompt', 'prompt_file', 'depends_on'}):
+                or task.keys() - {'id', 'project', 'prompt', 'prompt_file', 'depends_on', 'repositories'}):
             raise ValueError('Invalid batch task keys')
         name = task['id']
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name):
@@ -85,14 +87,16 @@ def normalize_manifest(manifest, base, snapshot=False):
         prompt_bytes += len(prompt.encode('utf-8'))
         if prompt_bytes > MAX_STATE:
             raise ValueError('Batch prompts exceed size limit')
-        normalized.append(dict(id=name, project=project, prompt=prompt, depends_on=deps))
+        repositories = project_lock.repository_selection(task.get('repositories', []))
+        normalized.append(dict(id=name, project=project, prompt=prompt, depends_on=deps,
+                               repositories=repositories))
         graph[name] = deps
     for name, deps in graph.items():
         if not graph.keys() >= set(deps):
             raise ValueError(f'Unknown dependency for task {name}')
     # prepare validates cycles without traversing Python's call stack.
     TopologicalSorter(graph).prepare()
-    return dict(version=2, max_parallel=parallel, tasks=normalized)
+    return dict(version=BATCH_FORMAT_VERSION, max_parallel=parallel, tasks=normalized)
 
 
 def task_prompt(task, base, snapshot):
@@ -113,7 +117,7 @@ def task_prompt(task, base, snapshot):
 def union_resources(resources):
     union = {}
     for group in resources.values():
-        for path, record in group.items():
+        for path, record in group['roots'].items():
             if path in union and record['identity'] != union[path]['identity']:
                 raise ValueError(f'Resource identity changed: {path}')
             if path not in union or record['mode'] == 'rw':
@@ -130,12 +134,22 @@ def validate_state(directory, state):
             or normalize_manifest(state['manifest'], directory, snapshot=True) != state['manifest']):
         raise ValueError('Invalid batch snapshot')
     resources = state['resources']
-    projects = {task['project'] for task in state['manifest']['tasks']}
-    if not isinstance(resources, dict) or resources.keys() != projects:
+    tasks = state['manifest']['tasks']
+    if not isinstance(resources, dict) or resources.keys() != {task['id'] for task in tasks}:
         raise ValueError('Invalid resource snapshot')
-    for project, group in resources.items():
+    for task in tasks:
+        project = task['project']
+        snapshot = resources[task['id']]
+        if not isinstance(snapshot, dict) or snapshot.keys() != {'roots', 'bindings'}:
+            raise ValueError('Invalid task resource snapshot')
+        group = snapshot['roots']
         if not isinstance(group, dict) or project not in group:
             raise ValueError('Missing primary project resource')
+        bindings = snapshot['bindings']
+        if (not isinstance(bindings, dict) or bindings.keys() != set(task['repositories'])
+                or any(not isinstance(path, str) for path in bindings.values())
+                or group.keys() != {project, *bindings.values()}):
+            raise ValueError('Invalid repository bindings')
         for name, record in group.items():
             path = Path(name)
             if (not path.is_absolute() or str(path) != name or '..' in path.parts or '\0' in name

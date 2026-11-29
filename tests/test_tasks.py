@@ -983,7 +983,7 @@ class TaskTests(unittest.TestCase):
             '#!/bin/bash\n'
             'if [[ $* == "exec resume --help" ]]; then echo "  --json"; exit; fi\n'
             f'[[ $* == "exec resume --skip-git-repo-check --json {session} -" ]] || exit 99\n'
-            '[[ $(cat) == "resume task" ]] || exit 98\n'
+            'IFS= read -r task; [[ $task == "resume task" ]] || exit 98; cat >/dev/null\n'
             "cat <<'EVENTS'\n" + '\n'.join(map(json.dumps, events)) + '\nEVENTS\n'
             'echo "live stderr" >&2\n'
             'while [[ ! -f release ]]; do sleep 0.05; done\n'
@@ -1091,7 +1091,9 @@ class TaskTests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(invocations.read_text(),
                                  f'exec resume --skip-git-repo-check --json {requested.upper()} -\n')
-                self.assertEqual((self.root / 'prompt').read_text(), task + '\n')
+                body, scope = (self.root / 'prompt').read_text().split('\n\nRepository access', 1)
+                self.assertEqual(body, task)
+                self.assertIn('modes): {}', scope)
                 self.assertIn(f'SANDBOX_HANDOFF_EXIT_CODE={code}', result.stdout)
                 task_id = re.search(r' \| task: ([0-9a-f]{12}) \| resume: ' + requested + r'$',
                                     result.stderr.splitlines()[0])
@@ -1154,14 +1156,18 @@ class TaskTests(unittest.TestCase):
                 self.assertEqual(display, '')
                 self.assertEqual(marker, 'Codex started\n')
                 self.assertTrue(output.startswith(task + '\n'))
-                self.assertRegex(output[len(task) + 1:],
+                scope, scope_end, result_output = output[len(task) + 1:].partition(
+                    'This scope also applies when continuing earlier work.\n')
+                self.assertIn('modes): {}', scope)
+                self.assertTrue(scope_end)
+                self.assertRegex(result_output,
                                  r'^\[\d{2}:\d{2}:\d{2}\] 🤖 0 ❌ ERROR Codex '
                                  r'\[[^\n]+\] duration: \d+s \| task: [0-9a-f]{12}\n'
                                  r'SANDBOX_HANDOFF_EXIT_CODE=7\n\Z')
                 start = f'\r\n\x1b[1;36m{result.stderr.rstrip(chr(10))}\x1b[0m\r\n'.encode()
                 if setting == '1':
                     start += task.encode() + (b'\n\n' if len(task_args) == 1 else b'\r\n')
-                end = output[len(task) + 1:].splitlines()[0]
+                end = result_output.splitlines()[0]
                 self.assertEqual(os.read(master, 4096), start + f'\r\n\a\x1b[1;31m{end}\x1b[0m\r\n'.encode())
                 active = json.loads((self.root / 'active.json').read_text())
                 registered_task, = active.values()
@@ -1225,7 +1231,9 @@ class TaskTests(unittest.TestCase):
             env=dict(self.env, PATH=f'{self.root}:{self.env["PATH"]}', CDPATH=str(self.root)),
             capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((project / 'received').read_bytes(), body + b'\n')
+        received, scope = (project / 'received').read_bytes().split(b'\n\nRepository access', 1)
+        self.assertEqual(received, body)
+        self.assertIn(b'modes): {}', scope)
         self.assertEqual(result.stderr.count('START Codex'), 1)
         self.assertEqual(result.stdout.count('END Codex'), 1)
         self.assertEqual(result.stdout.count('SANDBOX_HANDOFF_EXIT_CODE=0'), 1)
@@ -1268,7 +1276,7 @@ class TaskTests(unittest.TestCase):
         codex.write_text(
             '#!/bin/bash\n'
             'if [[ $2 == --help ]]; then echo "  --json"; exit; fi\n'
-            '[[ $(cat) == "quick task" ]] || exit 99\n'
+            'IFS= read -r task; [[ $task == "quick task" ]] || exit 99; cat >/dev/null\n'
             '[[ ${PWD##*/} == "project with spaces" ]] || exit 98\n'
             f"echo '{{\"type\":\"thread.started\",\"thread_id\":\"{session}\"}}'\n"
             'exit 7\n')
