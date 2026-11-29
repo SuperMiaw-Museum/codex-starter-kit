@@ -48,19 +48,15 @@ choice rather than silently launching an agent.
 For Codex work on the worker, confirm the absolute bundle and project paths, read project AGENTS.md,
 and delegate through `bootstrap/orchestration/run-codex.sh` with a self-contained task
 file or `--task` argument. Declare every authorized external dependency with
-`--repo-ro ALIAS` for inspection or `--repo-rw ALIAS` for scoped edits, before
+`--repo-ro NAME` for inspection or `--repo-rw NAME` for scoped edits, before
 the prompt source. Declare the current scope again on session resume. In a
-version 4 batch, put aliases in `repositories_ro` and `repositories_rw` on
+version 4 batch, put repository names in `repositories_ro` and `repositories_rw` on
 each task that needs them. Without external declarations, the task has only
 its RW primary project.
 
-Use aliases in `~/.codex-starter-kit-repos/`. ChatGPT may create missing
-registry directories and symlinks for explicitly authorized external repositories
-after verifying their absolute paths and alias availability. Never overwrite,
-remove or retarget existing entries without separate authorization; report
-invalid or conflicting aliases. Registry links identify repositories only;
-mission access modes must always be passed as arguments or batch fields.
-Never bypass the registry. Carry these rules
+Use each repository's single directory basename under the worker account's
+`HOME`. The directory must exist and its canonical path must be strictly
+inside that HOME. Report missing or invalid repositories. Carry these rules
 and any additional access limits into delegated tasks. For nested handoffs,
 agents must declare modes explicitly and stay within the current mission's
 scope, including choosing a primary project within its writable scope. RO

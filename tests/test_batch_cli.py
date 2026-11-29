@@ -47,11 +47,12 @@ class BatchCliTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='kit-batch-tests-')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.project = self.root / 'project'
-        self.project.mkdir()
-        (self.root / 'alias').symlink_to(self.project)
         self.home = self.root / 'home'
         self.home.mkdir()
+        self.project = self.home / 'project'
+        self.project.mkdir()
+        (self.root / 'project').symlink_to(self.project)
+        (self.root / 'alias').symlink_to(self.project)
         bundle = self.root / 'bundle'
         self.internal = bundle / 'internal'
         self.orchestration = bundle / 'orchestration'
@@ -81,10 +82,11 @@ class BatchCliTests(unittest.TestCase):
                     'CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL': '2',
                     'CODEX_STARTER_KIT_LIVE_INSPECT': '1'}
         self.store = self.home / '.codex-starter-kit-batches'
-        self.other = self.root / 'other'
-        self.third = self.root / 'third'
-        self.other.mkdir()
-        self.third.mkdir()
+        self.other = self.home / 'other'
+        self.third = self.home / 'third'
+        for project in (self.other, self.third):
+            project.mkdir()
+            (self.root / project.name).symlink_to(project)
 
     def batch(self, *args, background=False):
         command = [str(self.orchestration / 'batch.sh'), *map(str, args)]
@@ -147,7 +149,6 @@ if prompt.startswith('wait'):
     def test_quota_wait_keeps_batch_slot_and_locks_until_same_session_resumes(self):
         gate = self.quota_fixture(0)
         self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
-        self.link('third', self.third)
         child = self.start(('first', 'alias', dict(prompt='quota', repositories_rw=['third'])),
                            ('next', 'alias', 'dependent', ['first']))
         self.batch_id(child.stdout.readline())
@@ -200,7 +201,7 @@ if prompt.startswith('wait'):
             self.assertNotIn('Waiting for Codex', stdout)
             self.assertEqual(stderr.count('START Codex'), 1)
 
-    def test_quota_retry_rejects_a_selected_alias_retarget(self):
+    def test_quota_retry_rejects_a_selected_home_symlink_retarget(self):
         gate = self.quota_fixture(0)
         link = self.link('selected', self.third)
         child = self.start(('first', 'project', dict(prompt='quota', repositories_rw=['selected'])))
@@ -282,7 +283,7 @@ if prompt.startswith('wait'):
                          [[], ['alpha', 'beta']])
         self.assertEqual(state['resources']['second']['bindings'],
                          {'alpha': str(self.other), 'beta': str(self.third)})
-        # Swapping aliases preserves the root/mode union but changes the bindings.
+        # Swapping HOME symlinks preserves the root/mode union but changes the bindings.
         alpha.unlink()
         beta.unlink()
         alpha.symlink_to(self.third)
@@ -369,9 +370,7 @@ if prompt.startswith('wait'):
         return json.loads(report.stdout)
 
     def link(self, name, target):
-        directory = self.home / '.codex-starter-kit-repos'
-        directory.mkdir(exist_ok=True)
-        link = directory / name
+        link = self.home / name
         link.symlink_to(target)
         return link
 
@@ -424,16 +423,25 @@ if prompt.startswith('wait'):
         self.link('same-root', self.other)
         self.link('primary', self.project)
         self.link('broken', self.root / 'missing')
-        (self.home / '.codex-starter-kit-repos' / 'regular').mkdir()
-        old_registry = self.home / '.codex-starter-kit-repos-rw'
+        self.link('escape', self.root)
+        self.link('home-root', self.home)
+        (self.home / 'regular').touch()
+        (self.project / 'nested').mkdir()
+        self.link('nested', self.project / 'nested')
+        old_registry = self.home / '.codex-starter-kit-repos'
         old_registry.mkdir()
         (old_registry / 'legacy').symlink_to(self.third)
         result = self.manual('project', '--repo-rw', 'legacy')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('Missing repository alias: legacy', result.stderr)
+        self.assertIn('Missing repository under HOME: legacy', result.stderr)
         for options in (
             ('--repo', 'extra'),
             ('--repo-ro', '../other'),
+            ('--repo-ro', str(self.other)),
+            ('--repo-ro', 'project/nested'),
+            ('--repo-ro', 'nested'),
+            ('--repo-ro', 'escape'),
+            ('--repo-ro', 'home-root'),
             ('--repo-ro', 'extra', '--repo-ro', 'extra'),
             ('--repo-ro', 'extra', '--repo-rw', 'extra'),
             ('--repo-ro', 'extra', '--repo-rw', 'same-root'),
@@ -450,7 +458,6 @@ if prompt.startswith('wait'):
 
     def test_direct_and_resumed_missions_select_explicit_modes(self):
         self.link('extra', self.other)
-        self.link('third', self.third)
         for mode in ('ro', 'rw'):
             result = self.manual('project', f'--repo-{mode}', 'extra')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -532,7 +539,7 @@ if prompt.startswith('wait'):
         self.assertEqual(second.returncode, 0, (stdout, stderr))
 
     def test_shared_external_and_writer_contention(self):
-        repository = self.root / 'z-external'
+        repository = self.home / 'z-external'
         repository.mkdir()
         self.link('first', repository)
         self.link('alias', repository)
@@ -585,9 +592,9 @@ if prompt.startswith('wait'):
         rejected = self.batch('run', self.manifest(('a', 'other', 'x')))
         self.assertEqual(rejected.returncode, 2, rejected.stderr)
         (self.other / '.git').unlink()
-        link = self.link('third', self.third)
+        link = self.link('selected', self.third)
         child = self.start(('a', 'project', 'wait-first'),
-                           ('b', 'other', dict(prompt='never', repositories_ro=['third']), ['a']))
+                           ('b', 'other', dict(prompt='never', repositories_ro=['selected']), ['a']))
         self.wait_for(self.project / 'wait-first.supervisor')
         blocked = self.manual(nested)
         self.assertEqual(blocked.returncode, 75)
@@ -654,10 +661,10 @@ if prompt.startswith('wait'):
         self.assertEqual((self.other / 'order').read_text(), 'later\n')
 
     def test_worker_crash_fences_reader_and_retains_session(self):
-        external = self.root / 'external'
+        external = self.home / 'external'
         external.mkdir()
-        link = self.link('external', external)
-        child = self.start(('a', 'project', dict(prompt='wait-first', repositories_ro=['external'])),
+        link = self.link('selected', external)
+        child = self.start(('a', 'project', dict(prompt='wait-first', repositories_ro=['selected'])),
                            ('b', 'other', 'never', ['a']))
         marker = self.project / 'wait-first.supervisor'
         self.wait_for(marker)
@@ -672,7 +679,7 @@ if prompt.startswith('wait'):
         self.assertEqual(row['status'], 'unknown')
         self.assertIn('session_id', row)
         self.assertEqual(self.manual('third').returncode, 0)
-        self.assertEqual(self.manual('third', '--repo-ro', 'external').returncode, 76)
+        self.assertEqual(self.manual('third', '--repo-ro', 'selected').returncode, 76)
         link.unlink()
         self.assertEqual(self.manual(external).returncode, 76)
         self.assertFalse((self.other / 'order').exists())

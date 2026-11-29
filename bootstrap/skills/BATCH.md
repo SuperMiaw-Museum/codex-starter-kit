@@ -26,7 +26,7 @@ Set `version` to 4 and put `project` on every task. Use `depends_on` for task ID
 }
 ```
 
-Declare every authorized external dependency per task using `repositories_ro` for inspection and `repositories_rw` for scoped edits. Omit both arrays or leave them empty for a primary-only task. Use preconfigured registry aliases and report missing ones. Nested handoffs also require explicit modes within the current task's scope. Never use registry symlink changes to grant or change mission access. See [Repository access](REPOSITORIES.md).
+Declare every authorized external dependency per task using `repositories_ro` for inspection and `repositories_rw` for scoped edits. Omit both arrays or leave them empty for a primary-only task. Use directory basenames under the worker account's HOME and report missing or invalid repositories. Nested handoffs also require explicit modes within the current task's scope. See [Repository access](REPOSITORIES.md).
 
 The manifest limit and the host setting `CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL` each default to 1. The host setting coordinates batch supervisors under the same account and lock directory. Active batches must use the same host setting. Direct runs and batches share resource locks and fences.
 
@@ -66,7 +66,7 @@ If a task failed or is unknown, first review its partial edits. When it is safe 
 
 ## Scope and limitations
 
-The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task reserves its primary project for writing and applies the common alias and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected aliases, canonical roots, effective modes, and identities. Resume reuses the saved declarations and checks the current bindings and root identities before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
+The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task reserves its primary project for writing and applies the common HOME and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected repository names, canonical roots, effective modes, and identities. Resume reuses the saved declarations and checks the current bindings and root identities before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
 
 This is **not a security sandbox**: another terminal, an external Codex launcher, or a process with the same user permissions can still modify the files. Do not run unrelated tasks against the project while its batch is active.
 

@@ -4,17 +4,16 @@ These features are optional. Complete the [requirements](requirements.md) and ch
 
 ## Cloned repositories
 
-As a separate administration step, the human operator can provision aliases
-on the worker by creating symlinks to existing repositories in
-`~/.codex-starter-kit-repos/`. Each symlink basename is an alias. Its access
-mode is chosen independently for each mission.
+On the worker, select each external repository by its single directory
+basename directly under the worker account's `HOME`. The directory must exist
+and resolve to a canonical path strictly inside HOME.
 
 Select every external dependency before the prompt source. Repeat
-`--repo-ro ALIAS` for inspection and `--repo-rw ALIAS` for scoped edits. With
+`--repo-ro NAME` for inspection and `--repo-rw NAME` for scoped edits. With
 no selectors, the primary project is the only repository in scope and is RW.
-Duplicate aliases, multiple declarations of the same canonical root, and
-overlapping roots are rejected. This example uses the preconfigured aliases
-`schemas` and `shared-types`.
+Duplicate names, multiple declarations of the same canonical root, and
+overlapping roots are rejected. In this example, the external directories
+are `$HOME/schemas` and `$HOME/shared-types`.
 
 ```bash
 ./bootstrap/orchestration/run-codex.sh /absolute/project \
@@ -22,12 +21,22 @@ overlapping roots are rejected. This example uses the preconfigured aliases
   --task "Read the schemas and update the shared types to match."
 ```
 
-ChatGPT and delegated agents must report missing aliases and use explicit modes
-for nested handoffs within their existing access scope. Registry changes belong
-to separate user administration. The runner supplies canonical paths and modes
-to Codex and takes cooperative reservations. RO does not enforce filesystem
-permissions. Git and destructive-operation safeguards still apply. See the
+ChatGPT and delegated agents report missing or invalid repositories. The
+runner supplies canonical paths and modes to Codex and takes cooperative
+reservations. RO is enforced through instructions and cooperative locking.
+Git and destructive-operation safeguards still apply. See the
 [repository access instructions](../bootstrap/skills/REPOSITORIES.md).
+
+For a nested handoff, choose a primary project within the parent mission's
+writable scope and declare dependencies within that mission's access limits.
+For example, the parent can hand off `shared-types` as the primary project
+and declare `schemas` again in RO mode. Launch after the parent reservation
+has been released to avoid lock contention.
+
+```bash
+./bootstrap/orchestration/run-codex.sh "$HOME/shared-types" \
+  --repo-ro schemas --task "Review the shared types against the schemas."
+```
 
 A `BUSY` diagnostic (exit 75) identifies the conflicting canonical root or
 coordination scope.
@@ -99,7 +108,7 @@ the END notification.
 
 The session must already exist locally. An invalid or unavailable session fails rather than silently starting a new one. Omit `--resume` to start a fresh session.
 
-Re-declare the external aliases and access modes needed for the new task. Replace the
+Re-declare the external HOME directory names and access modes needed for the new task. Replace the
 example UUID with the session ID from the END notification.
 
 ```bash

@@ -30,7 +30,7 @@ SIGNAL_GRACE = 0.75
 CAPTURE_GRACE = 2
 DESCENDANT_GRACE = 3
 HANDLED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-USAGE = ('Usage: run-codex.sh PROJECT_DIR [--resume SESSION_ID] [--repo-ro ALIAS ...] [--repo-rw ALIAS ...] '
+USAGE = ('Usage: run-codex.sh PROJECT_DIR [--resume SESSION_ID] [--repo-ro NAME ...] [--repo-rw NAME ...] '
          '(TASK_FILE | --task-file TASK_FILE | --task "instructions")')
 
 
@@ -336,21 +336,21 @@ def repository_scope(project, snapshot):
                 if path != str(project)}
     return ('\n\nRepository access for this mission (canonical paths and modes): '
             + json.dumps(external, sort_keys=True)
-            + '\nSelected registry aliases (alias to canonical path): '
+            + '\nSelected HOME repository names (name to canonical path): '
             + json.dumps(snapshot['bindings'], sort_keys=True)
             + '\nUse only the primary project and the listed external repositories. '
               'RO permits inspection only. RW permits edits within the task scope. '
               'For nested handoffs, '
               'choose a primary project within the current writable scope and pass each '
-              'external dependency explicitly with --repo-ro or --repo-rw (batch: '
-              'repositories_ro or repositories_rw). Never widen access or modify '
-              'registry symlinks to express access modes. Report missing aliases. '
+              'external dependency by its worker HOME directory name with --repo-ro or --repo-rw '
+              '(batch: repositories_ro or repositories_rw). Stay within the current access '
+              'scope and report missing repositories. '
               'This scope also applies when continuing earlier work.').encode('utf-8')
 
 
 def verify_snapshot(project, snapshot, message):
-    repositories = {alias: snapshot['roots'][path]['mode']
-                    for alias, path in snapshot['bindings'].items()}
+    repositories = {name: snapshot['roots'][path]['mode']
+                    for name, path in snapshot['bindings'].items()}
     if project_lock.task_snapshot(project, repositories) != snapshot:
         raise ValueError(message)
 

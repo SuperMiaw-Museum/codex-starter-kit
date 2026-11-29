@@ -215,8 +215,10 @@ def check_mount_layout(project):
                 raise ValueError(f'Unsupported mount layout for resource: {project}')
 
 
-def checked_root(path):
+def checked_root(path, *, home=None):
     project = canonical_project(path)
+    if home is not None and home not in project.parents:
+        raise ValueError(f'Repository must resolve strictly under HOME: {path.name}')
     key(project)
     check_mount_layout(project)
     # Git indirection may share writable metadata outside this reservation.
@@ -234,29 +236,18 @@ def checked_root(path):
 
 def repository_selection(readonly, writable):
     selection = {}
-    for field, mode, aliases in (('repositories_ro', 'ro', readonly),
-                                 ('repositories_rw', 'rw', writable)):
-        if not isinstance(aliases, list):
-            raise ValueError(f'{field} must be an array of repository aliases')
-        for alias in aliases:
-            if (not isinstance(alias, str) or alias in ('', '.', '..')
-                    or '/' in alias or any(ord(char) < 32 or ord(char) == 127 for char in alias)):
+    for field, mode, names in (('repositories_ro', 'ro', readonly),
+                               ('repositories_rw', 'rw', writable)):
+        if not isinstance(names, list):
+            raise ValueError(f'{field} must be an array of repository basenames')
+        for name in names:
+            if (not isinstance(name, str) or name in ('', '.', '..')
+                    or '/' in name or any(ord(char) < 32 or ord(char) == 127 for char in name)):
                 raise ValueError(f'{field} must contain repository basenames')
-            if alias in selection:
-                raise ValueError(f'Duplicate or conflicting repository alias: {alias}')
-            selection[alias] = mode
+            if name in selection:
+                raise ValueError(f'Duplicate or conflicting repository name: {name}')
+            selection[name] = mode
     return dict(sorted(selection.items()))
-
-
-def repository_directory():
-    directory = Path.home() / '.codex-starter-kit-repos'
-    try:
-        info = directory.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f'Expected a repository registry directory: {directory}')
-    return directory
 
 
 def task_snapshot(project, repositories=None):
@@ -265,21 +256,16 @@ def task_snapshot(project, repositories=None):
     modes = {project: 'rw'}
     bindings = {}
     if repositories:
-        directory = repository_directory()
-        for alias, mode in repositories.items():
-            link = directory / alias if directory is not None else None
-            if link is None or not os.path.lexists(link):
-                raise ValueError(f'Missing repository alias: {alias}')
-            if not link.is_symlink():
-                raise ValueError(f'Expected a repository symlink: {link}')
+        home = canonical_project(Path.home())
+        for name, mode in repositories.items():
             try:
-                root = checked_root(link)
+                root = checked_root(home / name, home=home)
             except FileNotFoundError as error:
-                raise ValueError(f'Missing target for repository alias: {alias}') from error
+                raise ValueError(f'Missing repository under HOME: {name}') from error
             if root in modes:
-                raise ValueError(f'Duplicate or conflicting repository root for alias {alias}: {root}')
+                raise ValueError(f'Duplicate or conflicting repository root for {name}: {root}')
             modes[root] = mode
-            bindings[alias] = str(root)
+            bindings[name] = str(root)
 
     resources = {str(root): {'mode': mode, 'identity': root_identity(root)}
                  for root, mode in sorted(modes.items())}

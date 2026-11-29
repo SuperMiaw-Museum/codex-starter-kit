@@ -91,8 +91,8 @@ def normalize_manifest(manifest, base, snapshot=False):
         repositories = project_lock.repository_selection(task.get('repositories_ro', []),
                                                          task.get('repositories_rw', []))
         normalized.append(dict(id=name, project=project, prompt=prompt, depends_on=deps,
-                               repositories_ro=[alias for alias, mode in repositories.items() if mode == 'ro'],
-                               repositories_rw=[alias for alias, mode in repositories.items() if mode == 'rw']))
+                               repositories_ro=[name for name, mode in repositories.items() if mode == 'ro'],
+                               repositories_rw=[name for name, mode in repositories.items() if mode == 'rw']))
         graph[name] = deps
     for name, deps in graph.items():
         if not graph.keys() >= set(deps):
@@ -163,7 +163,7 @@ def validate_state(directory, state):
                     or (name == project and record['mode'] != 'rw')
                     or not project_lock.valid_identity(record['identity'])):
                 raise ValueError('Invalid resource snapshot entry')
-        if any(group[path]['mode'] != repositories[alias] for alias, path in bindings.items()):
+        if any(group[path]['mode'] != repositories[name] for name, path in bindings.items()):
             raise ValueError('Repository bindings do not match declared modes')
     union_resources(resources)
     return state

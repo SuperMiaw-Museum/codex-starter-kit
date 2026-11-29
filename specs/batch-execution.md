@@ -57,8 +57,8 @@ tâche contient `id`, `project`, exactement un des champs `prompt` et
 `repositories_rw`. La liste `depends_on`, vide par défaut, contient des
 identifiants distincts de tâches du même manifeste. Les listes
 `repositories_ro` et `repositories_rw`, vides par défaut, contiennent les
-alias des dépôts externes à consulter ou à modifier, respectivement. Un
-alias ne peut apparaître qu’une fois par tâche. L’ordre du
+noms des répertoires de dépôts externes à consulter ou à modifier,
+respectivement. Un nom ne peut apparaître qu’une fois par tâche. L’ordre du
 tableau fixe le rang et peut inclure des références vers des tâches de rang
 supérieur.
 
@@ -83,12 +83,13 @@ Codex de cette tâche.
 
 ## Ressources communes aux lanceurs
 
-Le projet principal est RW. Le runner résout les noms sélectionnés dans
-`~/.codex-starter-kit-repos/`, administré séparément par l’utilisateur.
+Le projet principal est RW. Chaque nom sélectionné désigne un répertoire
+directement sous le `HOME` du compte d’exécution. Le chemin canonique du
+répertoire doit rester strictement à l’intérieur de ce HOME.
 Le mode vient de la déclaration de la tâche. Une sélection vide réserve
 uniquement le projet principal. Les déclarations qui désignent plusieurs
 fois la même racine canonique, y compris le projet principal, sont refusées.
-Un alias manquant ou associé à un lien invalide fait échouer l’admission.
+Un nom invalide ou un répertoire introuvable fait échouer l’admission.
 Les ressources des batches doivent rester hors des arbres de
 contrôle du batch et des verrous projet.
 
