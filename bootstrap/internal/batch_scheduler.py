@@ -24,7 +24,8 @@ HOST_CAP = 'CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'
 def snapshot_resources(manifest, check_project):
     resources = {}
     for task in manifest['tasks']:
-        snapshot = project_lock.task_snapshot(task['project'], task['repositories'])
+        repositories = project_lock.repository_selection(task['repositories_ro'], task['repositories_rw'])
+        snapshot = project_lock.task_snapshot(task['project'], repositories)
         for path in snapshot['roots']:
             check_project(Path(path))
         resources[task['id']] = snapshot
@@ -286,7 +287,8 @@ def worker(directory, state, rank, cap, index, batch_fd, policy_fd, slot_fd, fds
     inputs = run_codex.task_from_prompt(attempt.project, None, prompt, prompt)
     result = run_codex.run_task(
         inputs, None, False, cancelled, cooperative_batch=True,
-        repositories=task['repositories'], snapshot=state['resources'][task['id']],
+        repositories=project_lock.repository_selection(task['repositories_ro'], task['repositories_rw']),
+        snapshot=state['resources'][task['id']],
         resource_fds=dict(zip(sorted(union), fds)),
         reserved_modes=union, session_record=attempt.claim_path)
     attempt.finish(result)

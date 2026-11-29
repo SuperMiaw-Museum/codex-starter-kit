@@ -15,7 +15,7 @@ try:
 except ImportError:
     TopologicalSorter = None
 
-BATCH_FORMAT_VERSION = 3
+BATCH_FORMAT_VERSION = 4
 MAX_STATE = 16 * 1024 * 1024
 
 
@@ -63,7 +63,8 @@ def normalize_manifest(manifest, base, snapshot=False):
     prompt_bytes = 0
     for task in tasks:
         if (not isinstance(task, dict) or not {'id', 'project'} <= task.keys()
-                or task.keys() - {'id', 'project', 'prompt', 'prompt_file', 'depends_on', 'repositories'}):
+                or task.keys() - {'id', 'project', 'prompt', 'prompt_file', 'depends_on',
+                                  'repositories_ro', 'repositories_rw'}):
             raise ValueError('Invalid batch task keys')
         name = task['id']
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name):
@@ -87,9 +88,11 @@ def normalize_manifest(manifest, base, snapshot=False):
         prompt_bytes += len(prompt.encode('utf-8'))
         if prompt_bytes > MAX_STATE:
             raise ValueError('Batch prompts exceed size limit')
-        repositories = project_lock.repository_selection(task.get('repositories', []))
+        repositories = project_lock.repository_selection(task.get('repositories_ro', []),
+                                                         task.get('repositories_rw', []))
         normalized.append(dict(id=name, project=project, prompt=prompt, depends_on=deps,
-                               repositories=repositories))
+                               repositories_ro=[alias for alias, mode in repositories.items() if mode == 'ro'],
+                               repositories_rw=[alias for alias, mode in repositories.items() if mode == 'rw']))
         graph[name] = deps
     for name, deps in graph.items():
         if not graph.keys() >= set(deps):
@@ -146,8 +149,10 @@ def validate_state(directory, state):
         if not isinstance(group, dict) or project not in group:
             raise ValueError('Missing primary project resource')
         bindings = snapshot['bindings']
-        if (not isinstance(bindings, dict) or bindings.keys() != set(task['repositories'])
+        repositories = project_lock.repository_selection(task['repositories_ro'], task['repositories_rw'])
+        if (not isinstance(bindings, dict) or bindings.keys() != repositories.keys()
                 or any(not isinstance(path, str) for path in bindings.values())
+                or len(group) != len(bindings) + 1
                 or group.keys() != {project, *bindings.values()}):
             raise ValueError('Invalid repository bindings')
         for name, record in group.items():
@@ -158,6 +163,8 @@ def validate_state(directory, state):
                     or (name == project and record['mode'] != 'rw')
                     or not project_lock.valid_identity(record['identity'])):
                 raise ValueError('Invalid resource snapshot entry')
+        if any(group[path]['mode'] != repositories[alias] for alias, path in bindings.items()):
+            raise ValueError('Repository bindings do not match declared modes')
     union_resources(resources)
     return state
 

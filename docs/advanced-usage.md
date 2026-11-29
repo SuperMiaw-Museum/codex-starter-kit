@@ -4,29 +4,30 @@ These features are optional. Complete the [requirements](requirements.md) and ch
 
 ## Cloned repositories
 
-To make cloned Git repositories available to the agent, create symlinks under these optional directories in the VM account's home:
+As a separate administration step, the human operator can provision aliases
+on the worker by creating symlinks to existing repositories in
+`~/.codex-starter-kit-repos/`. Each symlink basename is an alias. Its access
+mode is chosen independently for each mission.
 
-- `~/.codex-starter-kit-repos-ro/`: repositories for inspection only.
-- `~/.codex-starter-kit-repos-rw/`: repositories for inspection and scoped editing.
-
-Use the symlink basename as the alias. An RO link takes precedence for the
-same canonical root even if the RW link has a different basename. The runner
-reserves the selected roots and includes their canonical paths and modes in
-the task instructions. These reservations and instructions are cooperative.
-The runner environment controls filesystem permissions. Git and destructive-operation
-safeguards still apply. See the [repository access instructions](../bootstrap/skills/REPOSITORIES.md).
-
-Select every external repository the handoff needs, including for inspection.
-Repeat `--repo ALIAS` after the project path and before the task file,
-`--task-file` or `--task`. With no selectors, the reservation and task scope
-cover only the primary project. This example uses the configured `schemas`
-and `shared-types` aliases.
+Select every external dependency before the prompt source. Repeat
+`--repo-ro ALIAS` for inspection and `--repo-rw ALIAS` for scoped edits. With
+no selectors, the primary project is the only repository in scope and is RW.
+Duplicate aliases, multiple declarations of the same canonical root, and
+overlapping roots are rejected. This example uses the preconfigured aliases
+`schemas` and `shared-types`.
 
 ```bash
 ./bootstrap/orchestration/run-codex.sh /absolute/project \
-  --repo schemas --repo shared-types \
-  --task "Check the project against the schemas and shared types. Do not edit files."
+  --repo-ro schemas --repo-rw shared-types \
+  --task "Read the schemas and update the shared types to match."
 ```
+
+ChatGPT and delegated agents must report missing aliases and use explicit modes
+for nested handoffs within their existing access scope. Registry changes belong
+to separate user administration. The runner supplies canonical paths and modes
+to Codex and takes cooperative reservations. RO does not enforce filesystem
+permissions. Git and destructive-operation safeguards still apply. See the
+[repository access instructions](../bootstrap/skills/REPOSITORIES.md).
 
 A `BUSY` diagnostic (exit 75) identifies the conflicting canonical root or
 coordination scope.
@@ -35,9 +36,10 @@ coordination scope.
 
 ## Batch tasks
 
-Use manifest version 3 and declare `repositories` separately on each task
-that uses external repositories. Omit the field or use an empty array for
-a primary-only task. See the [batch manifest example and commands](../bootstrap/skills/BATCH.md).
+Use manifest version 4 and declare external dependencies per task in
+`repositories_ro` and `repositories_rw`. Omit both fields or use empty arrays
+for a primary-only task. Batch resume reuses the saved declarations and checks
+for drift. Versions 1 through 3 are rejected. See the [batch manifest example and commands](../bootstrap/skills/BATCH.md).
 
 ## Dedicated playground VM
 
@@ -97,19 +99,20 @@ the END notification.
 
 The session must already exist locally. An invalid or unavailable session fails rather than silently starting a new one. Omit `--resume` to start a fresh session.
 
-Select the external repositories needed for the new task again. Replace the
+Re-declare the external aliases and access modes needed for the new task. Replace the
 example UUID with the session ID from the END notification.
 
 ```bash
 ./bootstrap/orchestration/run-codex.sh /absolute/project \
   --resume 01234567-89ab-cdef-0123-456789abcdef \
-  --repo schemas --task "Continue reviewing the schema integration."
+  --repo-ro schemas --task "Continue reviewing the schema integration."
 ```
 
 ## Cancel automatic quota retries
 
 After an eligible 5-hour quota failure, the Codex runner can wait and resume
-the same session. The wait notice shows the scheduled resume time and the
+the same session with its original repository access after checking for drift.
+The wait notice shows the scheduled resume time and the
 cancellation command with the full task ID.
 
 Cancel one pending retry by copying that command or using the full task ID from

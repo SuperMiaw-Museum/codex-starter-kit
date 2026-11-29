@@ -5,8 +5,8 @@ Python 3.9 ou ultérieur et les primitives Linux du runner direct. Le runner
 transmet les prompts sur stdin et utilise sa configuration Codex habituelle
 pour le transport, l’authentification et les permissions.
 
-Le manifeste et l’état exigent la version 3. La version de l’état est portée
-par son champ `manifest.version`. Les commandes refusent les versions 1 et 2
+Le manifeste et l’état exigent la version 4. La version de l’état est portée
+par son champ `manifest.version`. Les commandes refusent les versions 1 à 3
 avec un diagnostic explicite et le code 2. Les fichiers existants restent
 intacts, sans migration ni suppression.
 
@@ -50,13 +50,15 @@ au batch interrompt le processus sans code choisi ni finalisation par le CLI.
 ## Manifeste et admission
 
 Le manifeste est un fichier régulier UTF-8 d’au plus 16 Mio. Son objet JSON
-contient `version: 3`, un tableau non vide `tasks` et un
+contient `version: 4`, un tableau non vide `tasks` et un
 `max_parallel` facultatif, entier positif par défaut égal à 1. Chaque
 tâche contient `id`, `project`, exactement un des champs `prompt` et
-`prompt_file`, et peut définir `depends_on` et `repositories`. La liste
-`depends_on`, vide par défaut, contient des identifiants distincts de tâches
-du même manifeste. La liste `repositories`, vide par défaut, contient les
-noms uniques des liens vers les dépôts externes sélectionnés. L’ordre du
+`prompt_file`, et peut définir `depends_on`, `repositories_ro` et
+`repositories_rw`. La liste `depends_on`, vide par défaut, contient des
+identifiants distincts de tâches du même manifeste. Les listes
+`repositories_ro` et `repositories_rw`, vides par défaut, contiennent les
+alias des dépôts externes à consulter ou à modifier, respectivement. Un
+alias ne peut apparaître qu’une fois par tâche. L’ordre du
 tableau fixe le rang et peut inclure des références vers des tâches de rang
 supérieur.
 
@@ -67,7 +69,7 @@ et sans NUL. Un `prompt_file` doit être un fichier régulier UTF-8 d’au plus
 sont refusés avant publication. Les chemins relatifs restent relatifs au répertoire du chemin
 fourni pour le manifeste, même si ce chemin est un lien symbolique. Le
 snapshot contient les prompts inline, les chemins canoniques, les dépendances
-et la liste triée `repositories` de chaque tâche. L’objet `resources` est
+et les listes triées `repositories_ro` et `repositories_rw` de chaque tâche. L’objet `resources` est
 indexé par identifiant de tâche. Pour chaque tâche, `bindings` associe les
 noms sélectionnés à leurs racines canoniques, et `roots` contient le mode
 effectif et l’identité de chaque racine, dont le projet principal. Les
@@ -82,12 +84,12 @@ Codex de cette tâche.
 ## Ressources communes aux lanceurs
 
 Le projet principal est RW. Le runner résout les noms sélectionnés dans
-`~/.codex-starter-kit-repos-ro/` et `~/.codex-starter-kit-repos-rw/`.
-Une sélection vide réserve uniquement le projet principal. Deux liens vers
-le même chemin canonique désignent une seule ressource. Une déclaration RO
-s’applique à la racine même si elle utilise un autre nom. Un nom sélectionné
-manquant, ambigu ou associé à un lien invalide fait échouer l’admission,
-tout comme une déclaration RO du projet principal. Les ressources des batches doivent rester hors des arbres de
+`~/.codex-starter-kit-repos/`, administré séparément par l’utilisateur.
+Le mode vient de la déclaration de la tâche. Une sélection vide réserve
+uniquement le projet principal. Les déclarations qui désignent plusieurs
+fois la même racine canonique, y compris le projet principal, sont refusées.
+Un alias manquant ou associé à un lien invalide fait échouer l’admission.
+Les ressources des batches doivent rester hors des arbres de
 contrôle du batch et des verrous projet.
 
 L’admission utilise des flock non bloquants, pris dans l’ordre des chemins

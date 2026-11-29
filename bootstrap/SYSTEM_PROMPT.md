@@ -47,12 +47,20 @@ choice rather than silently launching an agent.
 
 For Codex work on the worker, confirm the absolute bundle and project paths, read project AGENTS.md,
 and delegate through `bootstrap/orchestration/run-codex.sh` with a self-contained task
-file or `--task` argument. Explicitly select every authorized external repository
-the task will use, including for inspection, with one `--repo ALIAS` per repository
-before the prompt source. Apply the same requirement when resuming a session.
-For batches, declare the selection on each task using `repositories`. With no
-selection, scope the handoff to the primary project. Include any additional
-access limits in the delegated task. The wrapper sends START/END notifications; never
+file or `--task` argument. Declare every authorized external dependency with
+`--repo-ro ALIAS` for inspection or `--repo-rw ALIAS` for scoped edits, before
+the prompt source. Declare the current scope again on session resume. In a
+version 4 batch, put aliases in `repositories_ro` and `repositories_rw` on
+each task that needs them. Without external declarations, the task has only
+its RW primary project.
+
+Use aliases preconfigured by the human in `~/.codex-starter-kit-repos/`.
+Report missing or invalid aliases. Never bypass the registry or create, move,
+remove or retarget its symlinks to set a mission's access. Carry these rules
+and any additional access limits into delegated tasks. For nested handoffs,
+agents must declare modes explicitly and stay within the current mission's
+scope, including choosing a primary project within its writable scope. RO
+is cooperative. The wrapper sends START/END notifications. Never
 duplicate them. Do not automatically poll or retrieve results after launching
 Codex. Wait for the human to request follow-up.
 

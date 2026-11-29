@@ -232,61 +232,55 @@ def checked_root(path):
     return project
 
 
-def repository_selection(aliases):
-    if (not isinstance(aliases, list)
-            or any(not isinstance(alias, str) or alias in ('', '.', '..')
-                   or '/' in alias or any(ord(char) < 32 or ord(char) == 127 for char in alias)
-                   for alias in aliases)
-            or len(set(aliases)) != len(aliases)):
-        raise ValueError('repositories must contain unique repository basenames')
-    return sorted(aliases)
+def repository_selection(readonly, writable):
+    selection = {}
+    for field, mode, aliases in (('repositories_ro', 'ro', readonly),
+                                 ('repositories_rw', 'rw', writable)):
+        if not isinstance(aliases, list):
+            raise ValueError(f'{field} must be an array of repository aliases')
+        for alias in aliases:
+            if (not isinstance(alias, str) or alias in ('', '.', '..')
+                    or '/' in alias or any(ord(char) < 32 or ord(char) == 127 for char in alias)):
+                raise ValueError(f'{field} must contain repository basenames')
+            if alias in selection:
+                raise ValueError(f'Duplicate or conflicting repository alias: {alias}')
+            selection[alias] = mode
+    return dict(sorted(selection.items()))
 
 
-def repository_directory(mode):
-    directory = Path.home() / f'.codex-starter-kit-repos-{mode}'
+def repository_directory():
+    directory = Path.home() / '.codex-starter-kit-repos'
     try:
         info = directory.lstat()
     except FileNotFoundError:
         return None
     if not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f'Expected a repository configuration directory: {directory}')
+        raise ValueError(f'Expected a repository registry directory: {directory}')
     return directory
 
 
-def task_snapshot(project, repositories):
-    """Resolve selected bindings and capture effective modes and root identities."""
+def task_snapshot(project, repositories=None):
+    """Resolve selected bindings and capture requested modes and root identities."""
     project = checked_root(project)
     modes = {project: 'rw'}
-    directories = {mode: repository_directory(mode) for mode in ('rw', 'ro')}
     bindings = {}
-    for alias in repositories:
-        matches = {}
-        for mode, directory in directories.items():
-            if directory is None:
-                continue
-            link = directory / alias
-            if os.path.lexists(link):
-                if not link.is_symlink():
-                    raise ValueError(f'Expected a repository symlink: {link}')
-                matches[mode] = checked_root(link)
-        if len(set(matches.values())) != 1:
-            raise ValueError(f'Missing or ambiguous repository alias: {alias}')
-        root = next(iter(matches.values()))
-        modes[root] = 'ro' if 'ro' in matches else modes.get(root, 'rw')
-        bindings[alias] = str(root)
-    readonly = directories['ro']
-    if readonly is not None:
-        for link in readonly.iterdir():
-            if link.is_symlink():
-                try:
-                    root = link.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    continue
-                if root in modes:
-                    modes[root] = 'ro'
+    if repositories:
+        directory = repository_directory()
+        for alias, mode in repositories.items():
+            link = directory / alias if directory is not None else None
+            if link is None or not os.path.lexists(link):
+                raise ValueError(f'Missing repository alias: {alias}')
+            if not link.is_symlink():
+                raise ValueError(f'Expected a repository symlink: {link}')
+            try:
+                root = checked_root(link)
+            except FileNotFoundError as error:
+                raise ValueError(f'Missing target for repository alias: {alias}') from error
+            if root in modes:
+                raise ValueError(f'Duplicate or conflicting repository root for alias {alias}: {root}')
+            modes[root] = mode
+            bindings[alias] = str(root)
 
-    if modes[project] == 'ro':
-        raise ValueError(f'Main project is configured read-only: {project}')
     resources = {str(root): {'mode': mode, 'identity': root_identity(root)}
                  for root, mode in sorted(modes.items())}
     validate_roots(resources)
@@ -466,7 +460,7 @@ def project_execution(project, reservation_fd=None, *, resources=None, resource_
     """Verify a borrowed reservation or acquire a complete direct reservation."""
     name = str(canonical_project(project))
     if resources is None:
-        resources = task_snapshot(project, [])['roots']
+        resources = task_snapshot(project)['roots']
     if reservation_fd is None and resource_fds is None:
         with reserve_resources(resources) as fds:
             with project_execution(project, resources=resources, resource_fds=fds) as locks:

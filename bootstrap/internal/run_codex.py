@@ -30,7 +30,7 @@ SIGNAL_GRACE = 0.75
 CAPTURE_GRACE = 2
 DESCENDANT_GRACE = 3
 HANDLED_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
-USAGE = ('Usage: run-codex.sh PROJECT_DIR [--resume SESSION_ID] [--repo ALIAS ...] '
+USAGE = ('Usage: run-codex.sh PROJECT_DIR [--resume SESSION_ID] [--repo-ro ALIAS ...] [--repo-rw ALIAS ...] '
          '(TASK_FILE | --task-file TASK_FILE | --task "instructions")')
 
 
@@ -39,17 +39,14 @@ def task_input(args):
         raise ValueError(USAGE)
     project, *args = args
     resume = None
-    repositories = []
-    while args and args[0] in ('--resume', '--repo'):
+    repositories = {'--repo-ro': [], '--repo-rw': []}
+    while args and (args[0] == '--resume' or args[0] in repositories):
         option = args[0]
-        # A lone --repo remains a positional task filename.
-        if option == '--repo' and len(args) == 1:
-            break
         if len(args) < 3:
             raise ValueError(USAGE)
         value = args[1]
-        if option == '--repo':
-            repositories.append(value)
+        if option in repositories:
+            repositories[option].append(value)
         else:
             if resume is not None or not re.fullmatch(
                     r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value):
@@ -60,7 +57,7 @@ def task_input(args):
         prompt = os.fsencode(args[1])
         body = prompt
     elif ((len(args) == 2 and args[0] == '--task-file')
-          or (len(args) == 1 and args[0] not in ('--task', '--task-file', '--resume'))):
+          or (len(args) == 1 and args[0] not in ('--task', '--task-file', '--resume', '--repo'))):
         try:
             fd = os.open(args[-1], os.O_RDONLY | os.O_NONBLOCK)
             with os.fdopen(fd, 'rb') as task:
@@ -76,7 +73,7 @@ def task_input(args):
         raise ValueError('Task must not be empty')
     project = project_lock.canonical_project(project or '.')
     return (task_from_prompt(project, resume, body, prompt),
-            project_lock.repository_selection(repositories))
+            project_lock.repository_selection(repositories['--repo-ro'], repositories['--repo-rw']))
 
 
 def task_from_prompt(project, resume, body, prompt):
@@ -339,13 +336,22 @@ def repository_scope(project, snapshot):
                 if path != str(project)}
     return ('\n\nRepository access for this mission (canonical paths and modes): '
             + json.dumps(external, sort_keys=True)
+            + '\nSelected registry aliases (alias to canonical path): '
+            + json.dumps(snapshot['bindings'], sort_keys=True)
             + '\nUse only the primary project and the listed external repositories. '
               'RO permits inspection only. RW permits edits within the task scope. '
+              'For nested handoffs, '
+              'choose a primary project within the current writable scope and pass each '
+              'external dependency explicitly with --repo-ro or --repo-rw (batch: '
+              'repositories_ro or repositories_rw). Never widen access or modify '
+              'registry symlinks to express access modes. Report missing aliases. '
               'This scope also applies when continuing earlier work.').encode('utf-8')
 
 
 def verify_snapshot(project, snapshot, message):
-    if project_lock.task_snapshot(project, snapshot['bindings']) != snapshot:
+    repositories = {alias: snapshot['roots'][path]['mode']
+                    for alias, path in snapshot['bindings'].items()}
+    if project_lock.task_snapshot(project, repositories) != snapshot:
         raise ValueError(message)
 
 
@@ -609,7 +615,7 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
 
 
 def run_task(task, reservation_fd, live, cancelled, isolation=None, *, cooperative_batch=False,
-             repositories=(), snapshot=None, resource_fds=None, reserved_modes=None, session_record=None):
+             repositories=None, snapshot=None, resource_fds=None, reserved_modes=None, session_record=None):
     if cancelled():
         return cancelled_result(cancelled())
     if cooperative_batch and ((reservation_fd is None and resource_fds is None)

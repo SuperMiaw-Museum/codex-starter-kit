@@ -8,8 +8,11 @@ or silently fall back to a fresh session if resumption fails. If the ID is
 unknown, ask the human or use an explicitly authorized lookup of task metadata.
 Treat a resumed session as potentially stale: supply a clear new task describing
 current intent and instruct Codex to re-check repository state and AGENTS.md.
-Select every external repository the new task will use with `--repo ALIAS`
-before the prompt source, even if it was selected earlier in the session.
+Declare every external dependency for the new task with `--repo-ro ALIAS`
+or `--repo-rw ALIAS` before the prompt source, even if it was selected earlier.
+Use preconfigured registry aliases and report missing ones. Apply the same
+explicit-mode rules to nested handoffs without widening the current scope
+or changing registry symlinks. See [Repository access](REPOSITORIES.md).
 Do not resume a session with another active task, and do not infer permission to
 commit, push, or edit additional repositories from session history. Keep the
 same asynchronous handoff and START/END notification rules as fresh tasks.

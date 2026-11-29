@@ -14,7 +14,10 @@ The runner reads task instructions through stdin, loads NVM if present, uses the
 configured Codex permissions, and reports `SANDBOX_HANDOFF_EXIT_CODE=N` when a
 started task finishes. For inline instructions use `--task`. For files, use
 either `--task-file FILE` or the positional file form shown above. Relative file
-paths resolve from the caller's directory.
+paths resolve from the caller's directory. Both runner examples use only
+the primary project. For an external dependency, place `--repo-ro ALIAS`
+or `--repo-rw ALIAS` before the prompt source. See the
+[handoff contract](handoff.md#delegate-implementation-or-substantial-project-work-to-codex).
 
 All checkouts share a private per-user registry at
 `/tmp/codex-starter-kit-tasks-UID` (Bash, Python 3.8 or newer, and Linux `/proc` required).

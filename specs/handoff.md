@@ -92,6 +92,14 @@ self-contained task that includes relevant constraints and verification:
 
 Adapt these home-relative examples to the VM, explicitly confirm the resolved
 absolute bundle and project paths, and replace the task with the requested work.
+The example uses only the primary project. For each external dependency, pass
+`--repo-ro ALIAS` or `--repo-rw ALIAS` before the prompt source, including when
+resuming a session. For a version 4 batch, use `repositories_ro` and
+`repositories_rw` per task. Use preconfigured aliases and report missing ones.
+Nested handoffs must declare modes explicitly and stay within the parent
+mission's scope. Registry symlink changes are separate user administration.
+See [Repository access](../bootstrap/skills/REPOSITORIES.md).
+
 The wrapper sends START and END automatically; do not add manual notifications or ask Codex to send
 duplicates. Keep the remote session identifier for long commands; do not automatically
 poll or retrieve results. The human requests any follow-up.

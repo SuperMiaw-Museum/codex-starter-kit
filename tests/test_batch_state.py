@@ -28,22 +28,27 @@ class BatchStateTests(unittest.TestCase):
         (self.root / 'alias').symlink_to(project, target_is_directory=True)
         tasks = [{'id': 'b', 'project': 'alias', 'prompt': 'First'},
                  {'id': 'a', 'project': 'alias', 'prompt': 'Second', 'depends_on': ['b']}]
-        raw = json.dumps(dict(version=3, tasks=tasks))
+        raw = json.dumps(dict(version=4, tasks=tasks))
         self.assertEqual(self.module.parse_manifest(raw, base=self.root),
-                         dict(version=3, max_parallel=1, tasks=[
-                             dict(tasks[0], project=str(project), depends_on=[], repositories=[]),
-                             dict(tasks[1], project=str(project), repositories=[]),
+                         dict(version=4, max_parallel=1, tasks=[
+                             dict(tasks[0], project=str(project), depends_on=[], repositories_ro=[], repositories_rw=[]),
+                             dict(tasks[1], project=str(project), repositories_ro=[], repositories_rw=[]),
                          ]))
 
     def test_manifest_refuses_unsupported_or_ambiguous_input(self):
         task = dict(id='a', project='.', prompt='x')
         for raw in (
-            '{"version":3,"version":3,"tasks":[]}',
+            '{"version":4,"version":4,"tasks":[]}',
             json.dumps(dict(version=True, tasks=[task])),
-            json.dumps(dict(version=3, tasks=[])),
-            json.dumps(dict(version=3, tasks=[task, task])),
-            json.dumps(dict(version=3, tasks=[dict(task, mode='read')])),
-            json.dumps(dict(version=3, tasks=[dict(task, id='../a')])),
+            json.dumps(dict(version=4, tasks=[])),
+            json.dumps(dict(version=4, tasks=[task, task])),
+            json.dumps(dict(version=4, tasks=[dict(task, mode='read')])),
+            json.dumps(dict(version=4, tasks=[dict(task, repositories=['extra'])])),
+            json.dumps(dict(version=4, tasks=[dict(task, repositories_ro='extra')])),
+            json.dumps(dict(version=4, tasks=[dict(task, repositories_rw=['extra', 'extra'])])),
+            json.dumps(dict(version=4, tasks=[dict(task, repositories_ro=['extra'],
+                                                  repositories_rw=['extra'])])),
+            json.dumps(dict(version=4, tasks=[dict(task, id='../a')])),
         ):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 self.module.parse_manifest(raw, base=self.root)
@@ -51,15 +56,16 @@ class BatchStateTests(unittest.TestCase):
     def test_snapshot_requires_per_task_selection_and_bound_resources(self):
         project = str(self.root / 'primary')
         external = str(self.root / 'external')
-        task = dict(id='a', project=project, prompt='work', depends_on=[], repositories=['extra'])
+        task = dict(id='a', project=project, prompt='work', depends_on=[], repositories_ro=['extra'], repositories_rw=[])
         primary = dict(mode='rw', identity=[[1, 2]])
         extra = dict(mode='ro', identity=[[1, 3]])
         snapshot = dict(roots={project: primary, external: extra}, bindings={'extra': external})
-        manifest = dict(version=3, max_parallel=1, tasks=[task])
+        manifest = dict(version=4, max_parallel=1, tasks=[task])
         state = dict(batch_id=self.root.name, manifest=manifest, resources={'a': snapshot})
         self.assertEqual(self.module.validate_state(self.root, state), state)
         for group in (dict(snapshot, bindings={}), dict(snapshot, bindings={'extra': project}),
                       dict(snapshot, roots={project: primary}),
+                      dict(snapshot, roots={project: primary, external: dict(extra, mode='rw')}),
                       dict(snapshot, roots={project: extra, external: primary})):
             with self.subTest(group=group), self.assertRaises(ValueError):
                 self.module.validate_state(self.root, dict(state, resources={'a': group}))

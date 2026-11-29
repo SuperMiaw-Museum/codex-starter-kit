@@ -24,6 +24,8 @@ The playground is a dedicated, isolated environment for experimentation and test
 ## Usage
 
 Include the SSH destination, sudo authorization and task scope in the Codex handoff.
+Declare local external repository dependencies explicitly for each handoff using
+the [repository access rules](REPOSITORIES.md).
 
 Codex may use the playground when useful for the task, including installing dependencies, running Docker containers, building test environments and performing integration or end-to-end tests.
 

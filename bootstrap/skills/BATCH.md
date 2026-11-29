@@ -12,21 +12,21 @@ For longer instructions, use `"prompt_file": "prompts/implement.txt"` instead of
 
 Keep each task independently understandable. A later task may rely on files created by an earlier one, but it is not automatically a continuation of the same Codex conversation.
 
-Set `version` to 3 and put `project` on every task. Use `depends_on` for task IDs whose success is required before a task can start. Independent tasks can overlap when their declared resources are compatible and both parallel limits permit it.
+Set `version` to 4 and put `project` on every task. Use `depends_on` for task IDs whose success is required before a task can start. Independent tasks can overlap when their declared resources are compatible and both parallel limits permit it.
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "max_parallel": 2,
   "tasks": [
-    {"id": "generate", "project": "./api", "prompt_file": "prompts/generate.txt", "repositories": ["schemas"]},
+    {"id": "generate", "project": "./api", "prompt_file": "prompts/generate.txt", "repositories_ro": ["schemas"], "repositories_rw": ["shared-types"]},
     {"id": "lint", "project": "./frontend", "prompt": "Run the frontend lint checks."},
-    {"id": "verify", "project": "./api", "prompt": "Verify the generated output.", "depends_on": ["generate"]}
+    {"id": "verify", "project": "./api", "prompt": "Verify that the shared types match the schemas.", "depends_on": ["generate"], "repositories_ro": ["schemas", "shared-types"]}
   ]
 }
 ```
 
-Explicitly list the configured symlink basenames of every authorized external repository a task will use, including for inspection, in its `repositories` array. Tasks with the same primary project may select different repositories. Omit the field or use an empty array for a primary-only task.
+Declare every authorized external dependency per task using `repositories_ro` for inspection and `repositories_rw` for scoped edits. Omit both arrays or leave them empty for a primary-only task. Use preconfigured registry aliases and report missing ones. Nested handoffs also require explicit modes within the current task's scope. Never use registry symlink changes to grant or change mission access. See [Repository access](REPOSITORIES.md).
 
 The manifest limit and the host setting `CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL` each default to 1. The host setting coordinates batch supervisors under the same account and lock directory. Active batches must use the same host setting. Direct runs and batches share resource locks and fences.
 
@@ -47,7 +47,7 @@ bootstrap/orchestration/batch.sh resume <id>
 
 `status` prints JSON with the overall status and each task's status. It does not start Codex. `resume` checks durable results and continues from confirmed successes. A failed or ambiguous task anywhere in the batch blocks resume.
 
-Batch state is stored under `~/.codex-starter-kit-batches/<id>/`, separately from the project. Do not edit the state files or receipts by hand. Version 1 and 2 manifests and states are rejected with exit code 2. Existing files are preserved without migration or deletion.
+Batch state is stored under `~/.codex-starter-kit-batches/<id>/`, separately from the project. Do not edit the state files or receipts by hand. Version 1 through 3 manifests and states are rejected with exit code 2. Existing files are preserved without migration or deletion.
 
 ## Failures and recovery
 
@@ -66,7 +66,7 @@ If a task failed or is unknown, first review its partial edits. When it is safe 
 
 ## Scope and limitations
 
-The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task reserves its primary project for writing and applies the common alias and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected aliases, canonical roots, effective modes, and identities. Resume checks these against the current configuration before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
+The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task reserves its primary project for writing and applies the common alias and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected aliases, canonical roots, effective modes, and identities. Resume reuses the saved declarations and checks the current bindings and root identities before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
 
 This is **not a security sandbox**: another terminal, an external Codex launcher, or a process with the same user permissions can still modify the files. Do not run unrelated tasks against the project while its batch is active.
 
