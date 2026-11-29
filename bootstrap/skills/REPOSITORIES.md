@@ -1,10 +1,12 @@
 # External repository access — conditional instructions for ChatGPT
 
-Use preconfigured symlink basenames from the worker account's
-`~/.codex-starter-kit-repos/` registry. The human administers this registry
-separately from missions. Report missing or invalid aliases to the human.
-Never bypass the registry with a direct path, or create, move, remove or
-retarget a registry symlink to grant access or set a mission's mode.
+Use symlink basenames from the worker account's
+`~/.codex-starter-kit-repos/` registry. ChatGPT may create missing registry
+directories and symlinks for explicitly authorized external repositories after
+verifying their absolute paths and alias availability. Report invalid or
+conflicting aliases; never overwrite, remove or retarget existing entries
+without separate authorization. Never bypass the registry with a direct path.
+Registry links identify repositories only; mission modes are declared separately.
 
 Declare each authorized external dependency explicitly. After the primary
 project path and before the prompt source, repeat `--repo-ro ALIAS` for

@@ -54,9 +54,13 @@ version 4 batch, put aliases in `repositories_ro` and `repositories_rw` on
 each task that needs them. Without external declarations, the task has only
 its RW primary project.
 
-Use aliases preconfigured by the human in `~/.codex-starter-kit-repos/`.
-Report missing or invalid aliases. Never bypass the registry or create, move,
-remove or retarget its symlinks to set a mission's access. Carry these rules
+Use aliases in `~/.codex-starter-kit-repos/`. ChatGPT may create missing
+registry directories and symlinks for explicitly authorized external repositories
+after verifying their absolute paths and alias availability. Never overwrite,
+remove or retarget existing entries without separate authorization; report
+invalid or conflicting aliases. Registry links identify repositories only;
+mission access modes must always be passed as arguments or batch fields.
+Never bypass the registry. Carry these rules
 and any additional access limits into delegated tasks. For nested handoffs,
 agents must declare modes explicitly and stay within the current mission's
 scope, including choosing a primary project within its writable scope. RO
