@@ -5,7 +5,7 @@ import re
 import sys
 import time
 
-from task_registry import UnknownTask, deliver, end, start, status
+from task_registry import UnknownTask, cancel_all_quota_waits, deliver, end, quota_wait, start, status
 
 
 def cli_notify(message, phase, code, *, token=None, **details):
@@ -25,7 +25,28 @@ def main(args, *, manual=False):
         if len(args) != arity:
             return 2
 
-    if command == 'start' and len(args) in (3, 4, 5):
+    if command == '--cancel-quota-wait' and not manual:
+        cancel_usage = ('Usage: cancel-quota-wait.sh TASK_ID | --all\n'
+                        'Cancel a pending automatic quota retry by full task ID, or all pending retries.\n'
+                        'Example: cancel-quota-wait.sh --all')
+        if len(args) != 2:
+            print(cancel_usage, file=sys.stderr)
+            return 2
+        if args[1] in ('-h', '--help'):
+            print(cancel_usage)
+            return 0
+        if args[1] == '--all':
+            count = cancel_all_quota_waits()
+            if count:
+                print(f'Pending quota retry cancellations requested: {count}', flush=True)
+            else:
+                print('No pending automatic quota retries.', flush=True)
+            return 0
+        if quota_wait(args[1], cancel=True) != 'waiting':
+            print('Task is not waiting for quota', file=sys.stderr)
+            return 3
+        print(f'Quota wait cancellation requested for task {args[1]}', flush=True)
+    elif command == 'start' and len(args) in (3, 4, 5):
         pid = int(args[3]) if len(args) >= 4 else None
         resume = args[4] if len(args) == 5 else None
         start(args[1], args[2], pid=pid, resume=resume, notify=cli_notify,

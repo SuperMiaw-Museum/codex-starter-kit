@@ -248,17 +248,39 @@ def terminal_text(value):
 
 
 def capture(path, session_output='', protected_output='', session_record=''):
+    from batch_state import unique_object
+
     render = terminal_text if protected_output else str
     session = None
+    thread_seen = False
+    consistent = True
+    terminal = None
+    failures = 0
+    complete = True
     with open(path, 'w', encoding='utf-8', buffering=1) as metadata:
-        for event in events(sys.stdin.buffer):
+        for line in sys.stdin.buffer:
+            try:
+                event = json.loads(line, object_pairs_hook=unique_object)
+                if not line.endswith(b'\n') or not isinstance(event, dict):
+                    raise ValueError('Incomplete event')
+            except (ValueError, RecursionError):
+                complete = False
+                continue
             kind = event.get('type')
-            if kind == 'thread.started' and session is None:
-                session = session_id(event.get('thread_id'))
+            if kind in ('thread.started', 'turn.started', 'turn.completed', 'error'):
+                terminal = None
+            if kind == 'thread.started':
+                observed = session_id(event.get('thread_id'))
+                if not observed or thread_seen and observed != session:
+                    consistent = False
+                thread_seen = True
+                if session is not None:
+                    continue
+                session = observed
                 if session is not None:
                     print(json.dumps({'session': session}), file=metadata, flush=True)
                     if session_record:
-                        from batch_state import read_text, unique_object, write_state
+                        from batch_state import read_text, write_state
 
                         claim = Path(session_record)
                         try:
@@ -293,6 +315,16 @@ def capture(path, session_output='', protected_output='', session_record=''):
                 error = event if kind == 'error' else event.get('error')
                 if isinstance(error, dict) and isinstance(error.get('message'), str):
                     print(render(error['message']), file=sys.stderr, flush=True)
+                if kind == 'turn.failed':
+                    failures += 1
+                    terminal = error if isinstance(error, dict) else None
+        if not complete or not consistent:
+            print(json.dumps({'session_invalid': True}), file=metadata, flush=True)
+        if complete and consistent and session and failures == 1 and terminal is not None:
+            evidence = {key: terminal[key] for key in ('message', 'codex_error_info', 'codexErrorInfo', 'rate_limits')
+                        if key in terminal}
+            if len(json.dumps(evidence)) <= 8192:
+                print(json.dumps({'terminal': evidence}), file=metadata, flush=True)
     if session is not None:
         marker = f'SANDBOX_HANDOFF_SESSION_ID={session}'
         print(marker, flush=True)
@@ -311,12 +343,8 @@ def notice_log_fd(path, flags):
     return fd
 
 
-def session_model(session, cwd=None):
-    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
-    if cwd is not None:
-        home = cwd / home
+def session_candidates(home, session):
     remaining_entries = MODEL_MAX_ENTRIES
-    remaining_bytes = MODEL_MAX_BYTES
     suffix = f'-{session}.jsonl'
 
     def candidates(directory, depth):
@@ -335,7 +363,15 @@ def session_model(session, cwd=None):
         except OSError:
             return
 
-    for path in candidates(home / 'sessions', 3):
+    yield from candidates(home / 'sessions', 3)
+
+
+def session_model(session, cwd=None):
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
+    if cwd is not None:
+        home = cwd / home
+    remaining_bytes = MODEL_MAX_BYTES
+    for path in session_candidates(home, session):
         if not remaining_bytes:
             break
         try:

@@ -168,6 +168,29 @@ are best effort: inaccessible terminals, broken output or a crash after state
 commit can lose a notice. The registry remains the count authority; notifications
 do not prove success. Do not delete registry files while tasks are running.
 
+## Automatic 5-hour quota recovery
+
+Direct, live-inspect and cooperative batch handoffs can resume the same session
+once after a terminal Codex failure, at the recorded reset plus 60 seconds.
+Recovery is enabled when JSON capture is available. Protected offline execution
+does not use quota recovery. The task keeps its reservations, execution fences,
+and any batch slot. A waiting notice includes the full task ID and the exact
+`cancel-quota-wait.sh TASK_ID` command. The command accepts only a currently
+waiting task and exits 3 when the wait has already ended or been claimed for
+launch. A cancelled wait exits 143. The supervisor sends a separate notice at
+resumption. Periodic countdowns go to the execution output, including the live
+pane when enabled. An interrupted supervisor does not restore a wait on restart.
+
+Evidence must identify the `codex` rate-limit scope as reached, show the 300-minute
+window at 100% and the weekly window below 100%, and give valid Unix reset times
+for both. It must come from a structured usage-limit terminal error
+with embedded `rate_limits`, or from a matching structured error immediately
+preceded by its quota snapshot in the same session rollout during the attempt.
+Message-only errors, rollouts that omit structured errors, unknown scopes,
+spend-control refusals, missing or mixed session IDs, partial capture, and
+global or cached quota snapshots cannot authorize a retry. Availability
+depends on the fields emitted by the installed Codex version.
+
 ## Verify and report
 
 Once the human explicitly requests a follow-up, inspect the task's exit status and output, review changes, and run relevant checks before reporting success. Summarize the result, validation performed, and any remaining blockers. Report failures accurately, including incomplete work.

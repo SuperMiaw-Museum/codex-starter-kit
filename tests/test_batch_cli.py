@@ -1,8 +1,10 @@
 """Offline batch CLI tests with a copied bootstrap and private test state."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -105,6 +107,112 @@ class BatchCliTests(unittest.TestCase):
                 return
             time.sleep(0.02)
         self.fail(f'Not observed: {path}')
+
+    def quota_fixture(self, retry_exit):
+        internal = self.internal / 'quota_recovery.py'
+        source = internal.read_text()
+        gate = self.project / 'reset'
+        internal.write_text(source.replace(
+            'remaining = deadline - time.time()',
+            f'remaining = 0 if Path({str(gate)!r}).exists() else 1'))
+        codex = self.root / 'codex'
+        test_codex = FAKE_CODEX.replace(
+            "and prompt != 'manual':",
+            "and prompt != 'manual' and os.environ.get('CODEX_STARTER_KIT_LIVE_INSPECT') != '0':")
+        codex.write_text(test_codex.replace("if prompt.startswith('wait'):", f"""
+if prompt == 'quota' or prompt.startswith('Continue the previous task'):
+    if prompt != 'quota':
+        assert sys.argv[1:3] == ['exec', 'resume']
+        assert sys.argv[-2] == '12345678-1234-1234-1234-123456789abc'
+        assert 'partial effects' in prompt
+        if not {retry_exit}:
+            raise SystemExit(0)
+    now = int(time.time())
+    print(json.dumps(dict(type='turn.failed', error=dict(
+        codexErrorInfo='usageLimitExceeded', rate_limits=dict(
+            limit_id='codex', rate_limit_reached_type='rate_limit_reached',
+            primary=dict(window_minutes=300, used_percent=100, resets_at=now + 30),
+            secondary=dict(window_minutes=10080, used_percent=20, resets_at=now + 86400))))), flush=True)
+    raise SystemExit(19 if prompt == 'quota' else {retry_exit})
+if prompt.startswith('wait'):
+""".rstrip()))
+        return gate
+
+    def test_quota_wait_keeps_batch_slot_and_locks_until_same_session_resumes(self):
+        gate = self.quota_fixture(0)
+        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
+        child = self.start(('first', 'alias', 'quota'), ('next', 'alias', 'dependent', ['first']))
+        self.batch_id(child.stdout.readline())
+        waiting = child.stdout.readline()
+        while waiting and 'Waiting for Codex' not in waiting:
+            waiting = child.stdout.readline()
+        self.assertIn('cancel-quota-wait.sh', waiting)
+        self.assertEqual(self.manual('alias').returncode, 75)
+        slot, = (self.root / 'locks').glob('*/v2-slot-0')
+        with slot.open('rb') as stream:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        competitor = self.batch('run', self.manifest(('other', 'other', 'independent')), background=True)
+        self.batch_id(competitor.stdout.readline())
+        self.assertFalse((self.other / 'order').exists())
+        self.assertEqual((self.project / 'order').read_text(), 'quota\n')
+        gate.touch()
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 0, (stdout, stderr))
+        self.assertEqual(stdout.count('Resuming Codex'), 1)
+        self.assertEqual(stdout.count('END Codex'), 2)
+        self.assertTrue((self.project / 'order').read_text().endswith('dependent\n'))
+        competitor.communicate(timeout=8)
+        self.assertEqual(competitor.returncode, 0)
+
+    def test_direct_quota_wait_can_cancel_and_second_failure_is_terminal(self):
+        gate = self.quota_fixture(23)
+        command = [str(self.orchestration / 'run-codex.sh'), str(self.project), '--task', 'quota']
+        for cancel in (True, False):
+            child = subprocess.Popen(command, env=dict(self.env, CODEX_STARTER_KIT_LIVE_INSPECT='0'),
+                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(self.clean_child, child)
+            waiting = child.stdout.readline()
+            while waiting and 'Waiting for Codex' not in waiting:
+                waiting = child.stdout.readline()
+            match = re.search(r'task: ([0-9a-f]{32})', waiting)
+            self.assertIsNotNone(match, waiting)
+            if cancel:
+                cancelled = subprocess.run([self.orchestration / 'cancel-quota-wait.sh', match[1]],
+                                           env=self.env, capture_output=True, timeout=5)
+                self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+            else:
+                gate.touch()
+            stdout, stderr = child.communicate(timeout=8)
+            self.assertEqual(child.returncode, 143 if cancel else 23, (stdout, stderr))
+            self.assertEqual(stdout.count('Resuming Codex'), int(not cancel))
+            self.assertNotIn('Waiting for Codex', stdout)
+            self.assertEqual(stderr.count('START Codex'), 1)
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux unavailable')
+    def test_quota_wait_is_visible_and_resumes_in_the_live_pane(self):
+        gate = self.quota_fixture(0)
+        command = [str(self.orchestration / 'run-codex.sh'), str(self.project), '--task', 'quota']
+        child = subprocess.Popen(command, env=self.env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.clean_child, child)
+        self.assertIn('SANDBOX_HANDOFF_TMUX_SESSION=', child.stdout.readline())
+        attachment = child.stdout.readline().split(': ', 1)[1]
+        tmux, socket_flag, socket, *_ = shlex.split(attachment)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                pane = subprocess.run([tmux, socket_flag, socket, 'capture-pane', '-p'],
+                                      text=True, capture_output=True, timeout=2)
+                if 'Waiting for Codex' in pane.stdout:
+                    break
+                time.sleep(0.02)
+            self.assertIn('Waiting for Codex', pane.stdout)
+        finally:
+            gate.touch()
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 0, (stdout, stderr))
+        self.assertEqual((self.project / 'order').read_text().count('Continue the previous task'), 1)
 
     def test_snapshot_and_reservation_between_tasks(self):
         module = self.internal / 'batch_scheduler.py'

@@ -20,6 +20,7 @@ from batch_state import Attempt, RunResult
 from bubblewrap_exec import sealed_input
 from codex_notice import terminal_text
 import project_lock
+import quota_recovery
 import task_registry
 
 
@@ -321,9 +322,69 @@ def execute(command, project, env, task_file, metadata, cancelled, session_file=
                 pass
 
 
+def execute_with_quota_recovery(command, project, env, task_file, metadata, cancelled,
+                                session_file=None, report_capture_error=capture_error, lock_fds=(),
+                                *, protected=False, session_record=None, token=None, resume=None,
+                                resources=None):
+    started = time.time()
+    original = execute(command, project, env, task_file, metadata, cancelled,
+                       session_file, report_capture_error, lock_fds, protected=protected,
+                       session_record=session_record)
+    if (protected or not token or not metadata or cancelled() or original.kind != 'codex'
+            or original.capture_failed or not original.process_exit or original.process_exit < 0):
+        return original
+    evidence = quota_recovery.recovery(metadata, resume, project, env, started, time.time())
+    if not evidence or not descendants_quiescent() or cancelled():
+        return original
+    session, reset = evidence
+    continuation = task_file.with_name('continuation')
+    retry_metadata = metadata.with_name('resume-metadata')
+    flags = command[3:-2] if resume else command[2:-1]
+    retry_command = [*command[:2], 'resume', *flags, session, '-']
+
+    def prepare():
+        if resources is not None and project_lock.task_resources(project) != resources:
+            raise ValueError('Project resources changed before quota recovery')
+        with os.fdopen(os.open(continuation, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+            stream.write(quota_recovery.CONTINUATION)
+        retry_metadata.touch(mode=0o600, exist_ok=False)
+
+    def notify(message, phase, code):
+        task_registry.deliver(message, phase, code, sys.stdout)
+
+    def log(message):
+        try:
+            print(message, flush=True)
+        except OSError:
+            pass
+
+    try:
+        state = quota_recovery.wait(token, reset, cancelled, notify, log, prepare)
+    except (OSError, ValueError) as error:
+        capture_error(f'quota recovery unavailable: {error}')
+        return original
+    if cancelled() or state == 'cancelled':
+        return cancelled_result(cancelled() or signal.SIGTERM, original.process_exit)
+    if state != 'waiting':
+        return original
+    notify(f'Resuming Codex session {session} after 5-hour quota reset | task: {token}', 'RESUME', 0)
+    result = execute(retry_command, project, env, continuation, retry_metadata, cancelled,
+                     session_file, report_capture_error, lock_fds)
+    if result.kind == 'cancelled':
+        return result
+    try:
+        observed, _ = quota_recovery.capture_evidence(retry_metadata)
+    except (OSError, ValueError, RecursionError):
+        observed = None
+    if result.kind != 'codex' or result.capture_failed or observed != session:
+        capture_error('could not confirm continuation of the original session')
+        return original
+    return result
+
+
 def pane_worker(directory):
     """Run inside tmux; the outer supervisor owns registry transitions."""
-    command, project, capture = json.loads((directory / 'launch.json').read_text())
+    command, project, capture, token, resume, resources = json.loads((directory / 'launch.json').read_text())
     enable_subreaper()
     with handled_signals() as received:
         def cancelled():
@@ -342,9 +403,10 @@ def pane_worker(directory):
             capture_error(reason)
 
         try:
-            code = execute(command, project, os.environ, directory / 'task',
-                           directory / 'metadata' if capture else None,
-                           cancelled, directory / 'session-id', report_capture_error).exit_code
+            code = execute_with_quota_recovery(
+                command, Path(project), os.environ, directory / 'task',
+                directory / 'metadata' if capture else None, cancelled, directory / 'session-id',
+                report_capture_error, token=token, resume=resume, resources=resources).exit_code
         except OSError as error:
             print(f'Could not launch Codex: {error}', file=sys.stderr, flush=True)
             code = 127
@@ -358,10 +420,10 @@ def pane_worker(directory):
     return code
 
 
-def inspect(tmux, directory, name, project, command, capture, env, cancelled):
+def inspect(tmux, directory, name, project, command, capture, env, cancelled, token, resume, resources):
     socket = directory / 'socket'
     tmux = [tmux, '-S', str(socket)]
-    (directory / 'launch.json').write_text(json.dumps([command, str(project), capture]))
+    (directory / 'launch.json').write_text(json.dumps([command, str(project), capture, token, resume, resources]))
     try:
         launched = subprocess.run(
             [*tmux, '-f', '/dev/null', 'new-session', '-d', '-s', name, '-x', '120', '-y', '40',
@@ -466,12 +528,14 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
                 if not cancelled():
                     if tmux:
                         tmux_started = True
-                        code = inspect(tmux, directory, name, project, command, capture, env, cancelled)
+                        code = inspect(tmux, directory, name, project, command, capture, env, cancelled,
+                                       registered_token, resume, resources)
                         result = RunResult('tmux', code)
                     else:
-                        result = execute(command, project, env, task_file, metadata, cancelled,
-                                         lock_fds=lock_fds, protected=protected_command is not None,
-                                         session_record=session_record)
+                        result = execute_with_quota_recovery(
+                            command, project, env, task_file, metadata, cancelled, lock_fds=lock_fds,
+                            protected=protected_command is not None, session_record=session_record,
+                            token=registered_token, resume=resume, resources=resources)
             if cancelled():
                 result = cancelled_result(cancelled(), result.process_exit, capture_failed=result.capture_failed)
         except (OSError, subprocess.TimeoutExpired) as error:

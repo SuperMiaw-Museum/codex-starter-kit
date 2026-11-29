@@ -299,3 +299,48 @@ def summary(state, marker, task):
     mode = 'ChatGPT' if task['mode'] == 'Manual' else task['mode']
     return (f"[{time.strftime('%H:%M:%S')}] 🤖 {len(state)} {marker} "
             f"{mode} [{task['project']}]")
+
+
+def begin_quota_wait(token):
+    with locked_registry(write=True) as (directory, state):
+        task = state.get(token)
+        if not task or task['mode'] != 'Codex' or stale(task) or 'quota_wait' in task:
+            raise UnknownTask('Task cannot enter quota wait')
+        task['quota_wait'] = 'waiting'
+        save(directory, state)
+
+
+def quota_wait(token, *, claim=False, cancel=False):
+    if not re.fullmatch('[0-9a-f]{32}', token):
+        raise ValueError('Invalid task ID')
+    with locked_registry(write=claim or cancel) as (directory, state):
+        task = state.get(token)
+        if not task or task['mode'] != 'Codex' or stale(task):
+            return None
+        phase = task.get('quota_wait')
+        if cancel and mark_quota_wait_cancelled(task):
+            save(directory, state)
+        elif claim and phase in ('waiting', 'cancelled'):
+            del task['quota_wait']
+            save(directory, state)
+        return phase
+
+
+def mark_quota_wait_cancelled(task):
+    if task.get('quota_wait') != 'waiting':
+        return False
+    task['quota_wait'] = 'cancelled'
+    return True
+
+
+def cancel_all_quota_waits():
+    """Mark live pending waits under the same lock used to claim a retry."""
+    with locked_registry(write=True) as (directory, state):
+        count = 0
+        for task in state.values():
+            if (task.get('quota_wait') == 'waiting' and task['mode'] == 'Codex'
+                    and not stale(task) and mark_quota_wait_cancelled(task)):
+                count += 1
+        if count:
+            save(directory, state)
+        return count
