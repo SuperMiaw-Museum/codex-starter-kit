@@ -71,6 +71,29 @@ the END notification.
 
 The session must already exist locally. An invalid or unavailable session fails rather than silently starting a new one. Omit `--resume` to start a fresh session.
 
+## Cancel automatic quota retries
+
+After an eligible 5-hour quota failure, the Codex runner can wait and resume
+the same session. The wait notice shows the scheduled resume time and the
+cancellation command with the full task ID.
+
+Cancel one pending retry by copying that command or using the full task ID from
+the notice. From the kit directory on the same host, run:
+
+```bash
+./bootstrap/orchestration/cancel-quota-wait.sh 0123456789abcdef0123456789abcdef
+```
+
+Cancel all pending automatic quota retries for your user account on that host:
+
+```bash
+./bootstrap/orchestration/cancel-quota-wait.sh --all
+```
+
+Both forms affect only pending automatic quota retries and leave actively
+executing Codex tasks running. If there are no pending retries, `--all` prints
+`No pending automatic quota retries.` and exits successfully.
+
 ## Project resources
 
 Adapt an [AGENTS.md template](../templates/agents/) for project-specific instructions.

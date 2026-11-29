@@ -106,6 +106,7 @@ If you are unsure how to configure or verify the isolation, ask ChatGPT to help 
 ## Setup verification
 
 The kit's commands use Bash, `dirname`, and Python 3.8 or newer on Linux.
+The BATCH utility requires Python 3.9 or newer for `graphlib`.
 The Python modules use the standard library. For Codex tasks, provide Git,
 Codex CLI, and readable Linux procfs. The bridge requires Node.js with npm/npx.
 Persistent mode also requires tmux, a reachable systemd user manager, and
