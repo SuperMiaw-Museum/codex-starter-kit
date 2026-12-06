@@ -27,3 +27,4 @@ For additional configuration and optional features, see
 
 Once connected, give ChatGPT the [system prompt](bootstrap/SYSTEM_PROMPT.md)
 using the absolute path displayed by the startup command.
+Type `!help` in that conversation to see the available commands.

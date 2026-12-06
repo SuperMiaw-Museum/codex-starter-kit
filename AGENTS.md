@@ -6,7 +6,7 @@ This root AGENTS.md is authoritative for maintenance of codex-starter-kit.
   to maintain, not instructions governing this repository. Copy or adapt them for
   destination projects; do not apply their contents to repository maintenance.
 - Keep project instruction templates at `templates/agents/<name>/AGENTS.md`
-  and reusable ChatGPT shortcuts in `bootstrap/skills/PROMPT_SHORTCUTS.md`.
+  and reusable ChatGPT commands in `bootstrap/skills/COMMANDS.md`.
   Keep documentation and paths aligned.
 - Keep human bootstrap commands and `SYSTEM_PROMPT.md` at the root of
   `bootstrap/`, declarative optional ChatGPT skills in `bootstrap/skills/`, and

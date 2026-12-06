@@ -9,17 +9,32 @@ import re
 from pathlib import Path
 import stat
 import tempfile
+import time
 import uuid
+import unicodedata
 
 
 LOCK_ROOT = Path('/tmp') / f'codex-starter-kit-project-locks-{os.getuid()}'
 BUSY_EXIT = 75
 UNKNOWN_EXIT = 76
 RESERVATION_OPTION = '--reservation-fd'
+ADMISSION_TIMEOUT = 15
+ADMISSION_RETRY_INTERVAL = 0.05
+
+HOST_CAP = 'CODEX_STARTER_KIT_HOST_MAX_PARALLEL'
+LEGACY_HOST_CAP = 'CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'
+HOST_CAP_DOC = Path(__file__).resolve().parents[2] / 'docs' / 'advanced-usage.md'
 
 
 class ProjectBusy(Exception):
     """A project reservation or execution is already active."""
+
+
+class AdmissionTimeout(ProjectBusy):
+    """The internal resource admission mutex stayed busy past its deadline."""
+
+    def __init__(self):
+        super().__init__(f'resource admission timeout after {ADMISSION_TIMEOUT} seconds')
 
 
 class ProjectUnknown(Exception):
@@ -77,7 +92,7 @@ def check_file(info, *, single_link=True):
 
 
 @contextmanager
-def flock_file(directory, name, mode=fcntl.LOCK_EX, *, resource=None):
+def flock_file(directory, name, mode=fcntl.LOCK_EX, *, resource=None, _deadline=None):
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
@@ -89,12 +104,23 @@ def flock_file(directory, name, mode=fcntl.LOCK_EX, *, resource=None):
         if created:
             os.fchmod(fd, 0o600)
         check_file(os.fstat(fd))
-        try:
-            fcntl.flock(fd, mode | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno not in (errno.EACCES, errno.EAGAIN):
-                raise
-            raise ProjectBusy(resource or name) from error
+        while True:
+            if _deadline is not None and time.monotonic() >= _deadline:
+                raise AdmissionTimeout()
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if _deadline is None:
+                    raise ProjectBusy(resource or name) from error
+                remaining = _deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(ADMISSION_RETRY_INTERVAL, remaining))
+            else:
+                if _deadline is not None and time.monotonic() >= _deadline:
+                    raise AdmissionTimeout()
+                break
         yield fd
     finally:
         # LOCK_UN would also release the lock for inherited copies.
@@ -102,6 +128,62 @@ def flock_file(directory, name, mode=fcntl.LOCK_EX, *, resource=None):
 
 
 exclusive = flock_file
+
+
+def resource_admission(directory):
+    return exclusive(directory, 'resource-admission',
+                     _deadline=time.monotonic() + ADMISSION_TIMEOUT)
+
+
+def host_cap():
+    if LEGACY_HOST_CAP in os.environ:
+        raise ValueError(f'{LEGACY_HOST_CAP} is retired. Unset it and use {HOST_CAP}. '
+                         f'See {HOST_CAP_DOC}')
+    value = os.environ.get(HOST_CAP, '8')
+    if not re.fullmatch(r'[1-9][0-9]{0,8}', value):
+        raise ValueError(f'{HOST_CAP} must be an integer from 1 to 999999999. See {HOST_CAP_DOC}')
+    return int(value)
+
+
+@contextmanager
+def host_policy(directory, cap):
+    # Share the existing batch policy and slot names.
+    policy = f'v2-cap-{cap}'
+    with ExitStack() as held:
+        with resource_admission(directory):
+            for name in sorted(names_in(directory)):
+                if name.startswith('v2-cap-') and name != policy:
+                    try:
+                        with exclusive(directory, name):
+                            pass
+                    except ProjectBusy as error:
+                        active = name.removeprefix('v2-cap-')
+                        raise ProjectBusy(
+                            f'host parallelism policy conflict ({HOST_CAP} active={active}, '
+                            f'requested={cap}). See {HOST_CAP_DOC}') from error
+            fd = held.enter_context(flock_file(directory, policy, fcntl.LOCK_SH))
+        yield fd
+
+
+def try_host_slot(directory, cap, held, *, skip=()):
+    for index in range(cap):
+        if index in skip:
+            continue
+        try:
+            fd = held.enter_context(exclusive(directory, f'v2-slot-{index}'))
+        except ProjectBusy:
+            continue
+        return index, fd
+    return None
+
+
+@contextmanager
+def host_execution(cap):
+    with lock_directory() as directory, host_policy(directory, cap) as policy_fd, ExitStack() as held:
+        slot = try_host_slot(directory, cap, held)
+        if slot is None:
+            raise ProjectBusy(f'all {cap} host slots occupied ({HOST_CAP}). See {HOST_CAP_DOC}')
+        yield policy_fd, slot[1]
 
 
 def check_reservation(fd, directory, name, *, writable=True):
@@ -202,8 +284,9 @@ def root_identity(project):
     return chain
 
 
-def check_mount_layout(project):
+def check_mount_layout(project, *, scoped=False):
     # A bind mount of a subtree can hide its ancestry from path and inode checks.
+    filesystems = {}
     with open('/proc/self/mountinfo', 'rb') as stream:
         for line in stream:
             fields = line.split()
@@ -213,6 +296,14 @@ def check_mount_layout(project):
             if project in mount.parents or (root != b'/' and
                                            (mount == project or mount in project.parents)):
                 raise ValueError(f'Unsupported mount layout for resource: {project}')
+            if scoped and (mount == project or mount in project.parents):
+                filesystems.setdefault(mount, []).append(fields[fields.index(b'-') + 1])
+    if scoped:
+        nearest = max(filesystems, key=lambda mount: len(mount.parts), default=None)
+        types = filesystems.get(nearest, [])
+        if len(types) != 1 or types[0] not in (
+                b'ext2', b'ext3', b'ext4', b'xfs', b'btrfs', b'tmpfs', b'overlay'):
+            raise ValueError(f'Unsupported filesystem for directory scopes: {project}')
 
 
 def checked_root(path, *, home=None):
@@ -250,7 +341,118 @@ def repository_selection(readonly, writable):
     return dict(sorted(selection.items()))
 
 
-def task_snapshot(project, repositories=None):
+MISSING_DIRECTORY = [-1, -1]
+
+
+def normalize_scopes(scopes):
+    if not isinstance(scopes, list) or not scopes:
+        raise ValueError('write_scopes must be a nonempty array of rooted directory paths')
+    paths = set()
+    for scope in scopes:
+        if (not isinstance(scope, str) or not scope.startswith('/')
+                or any(ord(char) < 32 or ord(char) == 127 for char in scope)):
+            raise ValueError('Invalid write scope')
+        parts = scope.split('/')[1:]
+        if any(part in ('.', '..') or part.casefold() == '.git' for part in parts):
+            raise ValueError(f'Unsupported write scope: {scope}')
+        paths.add(Path('/' + '/'.join(filter(None, parts))))
+    return sorted(str(path) for path in paths if not any(parent in paths for parent in path.parents))
+
+
+def scope_identity(project, path):
+    """Walk without following links and retain the identity of every existing ancestor."""
+    relative = path.relative_to(project)
+    identity = root_identity(project)
+    fd = os.open(project, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if [info.st_dev, info.st_ino] != identity[0]:
+            raise ValueError(f'Scope project changed: {project}')
+        missing = False
+        for part in relative.parts:
+            if not missing:
+                try:
+                    child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    missing = True
+                else:
+                    os.close(fd)
+                    fd = child
+                    info = os.fstat(fd)
+                    identity.insert(0, [info.st_dev, info.st_ino])
+                    continue
+            identity.insert(0, MISSING_DIRECTORY)
+        for component, expected in zip((path, *path.parents), identity):
+            try:
+                info = component.lstat()
+            except FileNotFoundError:
+                if expected == MISSING_DIRECTORY:
+                    continue
+                raise
+            if (not stat.S_ISDIR(info.st_mode)
+                    or [info.st_dev, info.st_ino] != expected):
+                raise ValueError(f'Scope directory changed: {component}')
+        check_mount_layout(path, scoped=True)
+        # Recheck the project layout after the descriptor-relative walk.
+        if checked_root(project) != project or identity[-len(project.parts):] != root_identity(project):
+            raise ValueError(f'Scope project changed: {project}')
+        return identity
+    finally:
+        os.close(fd)
+
+
+def identity_matches(saved, current):
+    return len(saved) == len(current) and all(
+        old == new or old == MISSING_DIRECTORY for old, new in zip(saved, current))
+
+
+def scopes_for(project, snapshot):
+    return list(snapshot['roots'][str(project)].get('scopes', {'/': None}))
+
+
+def execution_resources(roots):
+    resources = {}
+    for project, record in roots.items():
+        scopes = record.get('scopes')
+        if scopes is None:
+            resources[project] = record
+            continue
+        for scope, identity in scopes.items():
+            resources[str(Path(project) / scope[1:])] = dict(
+                mode='rw', identity=identity, project=project)
+    return resources
+
+
+def verify_resource(path, info):
+    project = Path(info.get('project', path))
+    if checked_root(project) != project:
+        raise ValueError(f'Resource changed: {project}')
+    if 'project' in info:
+        current = scope_identity(project, path)
+        matches = identity_matches(info['identity'], current)
+    else:
+        current = root_identity(path)
+        matches = current == info['identity']
+    if not matches:
+        raise ValueError(f'Resource changed: {path}')
+    return current
+
+
+def verify_snapshot(saved, current):
+    if saved['bindings'] != current['bindings'] or saved['roots'].keys() != current['roots'].keys():
+        return False
+    for name, old in saved['roots'].items():
+        new = current['roots'][name]
+        if old['identity'] != new['identity'] or old['mode'] != new['mode']:
+            return False
+        before, after = old.get('scopes', {}), new.get('scopes', {})
+        if before.keys() != after.keys() or any(
+                not identity_matches(identity, after[scope]) for scope, identity in before.items()):
+            return False
+    return True
+
+
+def task_snapshot(project, repositories=None, *, write_scopes=None):
     """Resolve selected bindings and capture requested modes and root identities."""
     project = checked_root(project)
     modes = {project: 'rw'}
@@ -270,12 +472,78 @@ def task_snapshot(project, repositories=None):
     resources = {str(root): {'mode': mode, 'identity': root_identity(root)}
                  for root, mode in sorted(modes.items())}
     validate_roots(resources)
+    if write_scopes is not None:
+        scopes = normalize_scopes(write_scopes)
+        if scopes != ['/']:
+            resources[str(project)]['scopes'] = {
+                scope: scope_identity(project, project / scope[1:]) for scope in scopes}
     return {'roots': resources, 'bindings': bindings}
 
 
 def overlaps(first, first_identity, second, second_identity):
     return (first == second or first in second.parents or second in first.parents
-            or first_identity[0] in second_identity or second_identity[0] in first_identity)
+            or anchored_overlap(first, first_identity, second, second_identity)
+            or anchored_overlap(second, second_identity, first, first_identity))
+
+
+def anchored_overlap(first, first_identity, second, second_identity):
+    depth = next((index for index, pair in enumerate(first_identity)
+                  if pair != MISSING_DIRECTORY), None)
+    if depth is None or first_identity[depth] not in second_identity:
+        return False
+    if depth == 0:
+        return True
+    suffix = path_components(first)[-depth:]
+    second_depth = second_identity.index(first_identity[depth])
+    other_suffix = path_components(second)[-second_depth:] if second_depth else ()
+    common = min(len(suffix), len(other_suffix))
+    return suffix[:common] == other_suffix[:common]
+
+
+def path_components(path):
+    # Treat case and Unicode normalization aliases conservatively, including
+    # paths that do not yet have an inode to compare.
+    return tuple(unicodedata.normalize('NFKC', part).casefold() for part in path.parts)
+
+
+def path_relationship(requested, reserved):
+    first, second = path_components(requested), path_components(reserved)
+    if first == second:
+        return 'same directory' if requested == reserved else 'possible path alias'
+    if first == second[:len(first)]:
+        return 'requested ancestor'
+    if second == first[:len(second)]:
+        return 'requested descendant'
+    return 'identity alias'
+
+
+def describe_conflict(requested, mode, reserved, reserved_mode):
+    return (f'requested scope {str(requested)!r} ({mode}), '
+            f'reserved scope {str(reserved)!r} ({reserved_mode}), '
+            f'relationship: {path_relationship(requested, reserved)}')
+
+
+@contextmanager
+def resource_lease(directory, name, path, mode, other, *, shared=False):
+    with ExitStack() as held:
+        try:
+            fd = held.enter_context(flock_file(
+                directory, name, fcntl.LOCK_SH if shared else fcntl.LOCK_EX))
+        except ProjectBusy as error:
+            reserved_mode = 'rw'
+            if not shared:
+                try:
+                    with flock_file(directory, name, fcntl.LOCK_SH) as probe_fd:
+                        try:
+                            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            reserved_mode = 'ro'
+                        else:
+                            reserved_mode = 'unknown, released during check'
+                except ProjectBusy:
+                    pass
+            raise ProjectBusy(f'{other}: {describe_conflict(path, mode, other, reserved_mode)}') from error
+        yield fd
 
 
 def validate_roots(resources):
@@ -323,7 +591,10 @@ def open_record(directory, name):
 
 
 def check_resource_fences(directory, resource_key, names, *, shared=False):
-    check_fence(directory, resource_key + '.unknown')
+    try:
+        check_fence(directory, resource_key + '.unknown')
+    except ProjectUnknown as error:
+        raise ProjectUnknown('rw fence') from error
     prefix = resource_key + '.reader-'
     for name in names:
         if not name.startswith(prefix):
@@ -333,11 +604,11 @@ def check_resource_fences(directory, resource_key, names, *, shared=False):
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as error:
-            raise ProjectUnknown from error
+            raise ProjectUnknown('ro fence') from error
         try:
             previous = os.read(fd, 128)
             if not valid_boot_id(previous):
-                raise ProjectUnknown
+                raise ProjectUnknown('ro fence')
             if previous != boot_id():
                 # Several readers may concurrently inspect a stale fence.
                 try:
@@ -356,7 +627,7 @@ def check_resource_fences(directory, resource_key, names, *, shared=False):
                 os.stat(name, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
                 continue
-            raise ProjectUnknown
+            raise ProjectUnknown('ro fence')
         finally:
             os.close(fd)
 
@@ -385,15 +656,39 @@ def registered_roots(directory, names):
         yield path, identity
 
 
+def validate_reservation(requested):
+    previous = {}
+    for path, info in requested.items():
+        for other, held in previous.items():
+            if not overlaps(path, info['identity'], other, held['identity']):
+                continue
+            if (held['mode'] == 'ro' and info.get('project') == str(other)
+                    or info['mode'] == 'ro' and held.get('project') == str(path)):
+                # One batch can contain a whole-root reader and scoped writers.
+                continue
+            raise ValueError(f'Ambiguous overlapping reservation scopes: {path}, {other}')
+        previous[path] = info
+
+
+def check_scoped_fences(directory, path, mode, other, names, *, shared=False):
+    try:
+        check_resource_fences(directory, key(other), names, shared=shared)
+    except ProjectUnknown as error:
+        raise ProjectUnknown(describe_conflict(path, mode, other, str(error))) from error
+
+
 @contextmanager
-def reserve_resources(resources):
+def reserve_resources(resources, *, covered=()):
     """Acquire the complete set under a short admission lock, or release everything."""
-    validate_roots(resources)
     with lock_directory() as directory, ExitStack() as held:
-        with exclusive(directory, 'resource-admission'):
+        with resource_admission(directory):
             names = set(names_in(directory))
             known = dict(registered_roots(directory, names))
-            requested = {Path(name): info for name, info in resources.items()}
+            requested = {Path(name): dict(info, identity=verify_resource(Path(name), info))
+                         for name, info in resources.items()}
+            validate_reservation(requested)
+            for path, info in covered:
+                verify_resource(Path(path), info)
             identifiable = {key(path) + '.unknown' for path in known.keys() | requested.keys()}
             # Legacy fences contain only the boot ID. An unmapped current fence
             # could cover an ancestor or descendant of a requested root.
@@ -401,34 +696,32 @@ def reserve_resources(resources):
                 if name.endswith('.unknown'):
                     check_fence(directory, name)
             for path, info in requested.items():
-                if checked_root(path) != path or root_identity(path) != info['identity']:
-                    raise ValueError(f'Resource changed during admission: {path}')
                 for other, identity in known.items():
                     if path == other:
-                        if identity != info['identity']:
-                            check_resource_fences(directory, key(other), names)
-                            with exclusive(directory, key(other) + '.lock', resource=other):
+                        if not identity_matches(identity, info['identity']):
+                            check_scoped_fences(directory, path, info['mode'], other, names)
+                            with resource_lease(directory, key(other) + '.lock', path, info['mode'], other):
                                 os.unlink(key(other) + '.root', dir_fd=directory)
                             names.remove(key(other) + '.root')
                         continue
                     if overlaps(path, info['identity'], other, identity):
-                        with exclusive(directory, key(other) + '.lock', resource=other):
-                            check_resource_fences(directory, key(other), names)
+                        with resource_lease(directory, key(other) + '.lock', path, info['mode'], other):
+                            check_scoped_fences(directory, path, info['mode'], other, names)
             fds = {}
-            for name, info in sorted(resources.items()):
-                path = Path(name)
+            for path, info in sorted(requested.items()):
+                name = str(path)
                 resource_key = key(path)
                 shared = info['mode'] == 'ro'
-                fds[name] = held.enter_context(flock_file(
-                    directory, resource_key + '.lock', fcntl.LOCK_SH if shared else fcntl.LOCK_EX, resource=path))
+                fds[name] = held.enter_context(resource_lease(
+                    directory, resource_key + '.lock', path, info['mode'], path, shared=shared))
                 record = resource_key + '.root'
                 if record not in names:
                     publish(directory, record, json.dumps([name, info['identity']]).encode())
                 if not shared:
                     with exclusive(directory, resource_key + '.active', resource=path):
-                        check_resource_fences(directory, resource_key, names)
+                        check_scoped_fences(directory, path, info['mode'], path, names)
                 else:
-                    check_resource_fences(directory, resource_key, names, shared=True)
+                    check_scoped_fences(directory, path, info['mode'], path, names, shared=True)
         yield fds
 
 
@@ -457,21 +750,50 @@ def project_execution(project, reservation_fd=None, *, resources=None, resource_
             raise ValueError('A single reservation descriptor cannot cover external resources')
         resource_fds = {name: reservation_fd}
     with lock_directory() as directory, ExitStack() as active:
-        names = names_in(directory)
         execution_fds = []
-        for resource, info in sorted(resources.items()):
-            resource_key = key(Path(resource))
-            shared = info['mode'] == 'ro'
-            reserved = (reserved_modes or resources)[resource]['mode']
-            if not shared and reserved != 'rw':
-                raise ValueError('Writable task resource lacks a writable reservation')
-            check_reservation(resource_fds[resource], directory, resource_key + '.lock',
-                              writable=reserved == 'rw')
-            if not shared:
-                execution_fds.append(active.enter_context(exclusive(
-                    directory, resource_key + '.active', resource=resource)))
-            check_resource_fences(directory, resource_key, names, shared=shared)
-        yield tuple(resource_fds[resource] for resource in resources) + tuple(execution_fds)
+        borrowed = []
+        with resource_admission(directory):
+            names = set(names_in(directory))
+            known = dict(registered_roots(directory, names))
+            for resource, info in sorted(resources.items()):
+                path = Path(resource)
+                verify_resource(path, info)
+                resource_key = key(path)
+                shared = info['mode'] == 'ro'
+                coverage = reserved_modes or resources
+                covering = next((name for name in sorted(coverage, key=len, reverse=True)
+                                 if (name == resource or Path(name) in path.parents)
+                                 and (shared or coverage[name]['mode'] == 'rw')), None)
+                if covering is None or covering not in resource_fds:
+                    raise ValueError('Task resource lacks a covering reservation')
+                reserved = coverage[covering]
+                verify_resource(Path(covering), reserved)
+                fd = resource_fds[covering]
+                check_reservation(fd, directory, key(Path(covering)) + '.lock',
+                                  writable=reserved['mode'] == 'rw')
+                execution_fds.append(active.enter_context(resource_lease(
+                    directory, resource_key + '.active', path, info['mode'], path, shared=shared)))
+                record = resource_key + '.root'
+                if path in known and not identity_matches(known[path], info['identity']):
+                    check_scoped_fences(directory, path, info['mode'], path, names)
+                    with resource_lease(directory, resource_key + '.lock', path, info['mode'], path):
+                        os.unlink(record, dir_fd=directory)
+                    del known[path]
+                    names.remove(record)
+                if path not in known:
+                    publish(directory, record, json.dumps([resource, info['identity']]).encode())
+                    known[path] = info['identity']
+                # A covered child can have its own crash fence even if it has no reservation lock.
+                for other, identity in known.items():
+                    if overlaps(path, info['identity'], other, identity):
+                        if other != path:
+                            with resource_lease(directory, key(other) + '.active',
+                                                path, info['mode'], other):
+                                pass
+                        check_scoped_fences(directory, path, info['mode'], other, names,
+                                            shared=shared and other == path)
+                borrowed.append(fd)
+        yield tuple(dict.fromkeys(borrowed)) + tuple(execution_fds)
 
 
 class ExecutionFences:

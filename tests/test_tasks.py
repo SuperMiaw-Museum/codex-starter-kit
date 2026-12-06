@@ -1119,14 +1119,13 @@ class TaskTests(unittest.TestCase):
                          f'SANDBOX_HANDOFF_SESSION_ID={session}\nSANDBOX_HANDOFF_EXIT_CODE=0\n')
 
     def test_runner_optional_full_prompt(self):
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
-        self.addCleanup(os.close, slave)
-        tty.setraw(slave)
-        os.set_blocking(master, False)
-        entry = Path(os.ttyname(slave)).name
+        notices = self.root / 'notices'
         registry_script = self.bundle / 'internal/task_registry.py'
-        registry_script.write_text(registry_script.read_text().replace('entries = []', f'entries = [{entry!r}]'))
+        registry_script.write_text(registry_script.read_text().replace(
+            '        entries = []',
+            f'        with open({str(notices)!r}, "ab") as capture:\n'
+            '            capture.write(payload)\n'
+            '        entries = []'))
         bin_dir = self.root / 'bin'
         bin_dir.mkdir()
         codex = bin_dir / 'codex'
@@ -1140,6 +1139,7 @@ class TaskTests(unittest.TestCase):
         for setting, task_args in ((None, ['--task', task]), ('0', [str(task_file)]),
                                    ('1', ['--task', task]), ('1', [str(task_file)])):
             with self.subTest(setting=setting, from_file=len(task_args) == 1):
+                notices.write_bytes(b'')
                 env = self.env.copy()
                 if setting is not None:
                     env['CODEX_STARTER_KIT_SHOW_FULL_PROMPT'] = setting
@@ -1168,7 +1168,7 @@ class TaskTests(unittest.TestCase):
                 if setting == '1':
                     start += task.encode() + (b'\n\n' if len(task_args) == 1 else b'\r\n')
                 end = result_output.splitlines()[0]
-                self.assertEqual(os.read(master, 4096), start + f'\r\n\a\x1b[1;31m{end}\x1b[0m\r\n'.encode())
+                self.assertEqual(notices.read_bytes(), start + f'\r\n\a\x1b[1;31m{end}\x1b[0m\r\n'.encode())
                 active = json.loads((self.root / 'active.json').read_text())
                 registered_task, = active.values()
                 self.assertEqual(set(registered_task), {'started', 'project', 'label', 'mode', 'pid', 'identity'})

@@ -2,6 +2,9 @@
 
 These features are optional. Complete the [requirements](requirements.md) and choose a startup mode before configuring them.
 
+See [command restrictions](command-restrictions.md) for authorization,
+NO_GIT, and optional native Codex rules.
+
 ## Cloned repositories
 
 On the worker, select each external repository by its single directory
@@ -43,12 +46,75 @@ coordination scope.
 
 **Recommendation:** Prefer public repositories cloned without credentials, so the agent can inspect and edit files locally without being able to push changes. If remote write access is necessary, use narrowly scoped credentials restricted to the intended repositories. Keep Git push and publication operations on your trusted machine whenever possible.
 
+## Primary project write scopes
+
+Repeat `--write-scope /DIR` before the prompt to declare which directories
+a direct task may write. In a version 4 batch manifest, use the per-task
+`"write_scopes": ["/src/api", "/tests/api"]` field. A leading slash refers
+to the primary project root. Omitting the option or field, or specifying
+`/` alone, reserves the entire primary project. The manifest field takes a
+nonempty array. Root-level file edits and shared Git metadata require a
+whole-project reservation. Scoped tasks must skip Git commands and discovery.
+The launcher still checks metadata layout during admission. See
+[command restrictions](command-restrictions.md).
+
+```bash
+./bootstrap/orchestration/run-codex.sh /absolute/project \
+  --write-scope /src/api --write-scope /tests/api \
+  --task "Update the API implementation and its tests."
+```
+
+Codex starts at the primary project root and can read the entire project.
+Write scopes are cooperative declarations. The runner does not apply
+filesystem permissions. Use directory paths. Duplicate scopes and
+descendants already covered by a declared parent are collapsed. The runner
+rejects traversal components, files, symbolic links along retained paths,
+and unsupported mounts or filesystems. A missing directory can be reserved
+through its existing ancestors. A task may create missing ancestor
+directories as needed, accepting directories that another task creates
+first. Do not replace or modify those ancestors. Changes to existing
+ancestor identities invalidate the claim.
+
+Disjoint write scopes can run concurrently. Parent and descendant scopes
+conflict in either direction. A whole-project RO reservation conflicts with
+writers in any of its directories. External repository selections still
+cover their full canonical roots. The batch reserves the union before
+launching any task and holds it for the entire batch. `WAITING` reports a
+task blocked by another task in that batch. `BUSY` reports an admission
+refusal. Crash fences can block overlapping scopes with `UNKNOWN`.
+
 ## Batch tasks
 
 Use manifest version 4 and declare external dependencies per task in
 `repositories_ro` and `repositories_rw`. Omit both fields or use empty arrays
 for a primary-only task. Batch resume reuses the saved declarations and checks
 for drift. Versions 1 through 3 are rejected. See the [batch manifest example and commands](../bootstrap/skills/BATCH.md).
+
+## Host parallelism
+
+`CODEX_STARTER_KIT_HOST_MAX_PARALLEL` defaults to 8. It accepts a decimal
+integer from 1 through 999999999. Direct runs (including `--resume` and live
+inspection) and batch tasks share this limit across projects under the same
+UID and coordination directory. Each admitted Codex task holds one slot,
+including during automatic quota recovery. Manual task tracking and Codex
+launched outside the starter kit are outside this limit.
+
+A direct run returns `BUSY` (exit 75) when all slots are occupied. Batches
+wait for slots and also respect their manifest's `max_parallel`, which
+defaults to 1. When `max_parallel` exceeds the host cap, the scheduler
+prints the effective batch limit. Concurrent runs and batches must agree
+on the cap. A conflicting policy returns `BUSY` and reports the active
+and requested values.
+
+Remove `CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL` from the environment and
+set `CODEX_STARTER_KIT_HOST_MAX_PARALLEL` if you need a value other than 8.
+The retired variable is rejected even if both variables have the same
+value. To retain an explicit old cap of 1, set the new variable to 1.
+Drain old direct runs and upgrade their launchers before relying on the
+shared cap. Existing batch policy and slot files are reused, so older
+batches using the same cap still share their reservations while held.
+Older launchers lack the new descriptor inheritance for orphaned Codex
+processes. Drain those processes too before relying on the shared cap.
 
 ## Dedicated playground VM
 
@@ -144,9 +210,33 @@ executing Codex tasks running. If there are no pending retries, `--all` prints
 ## Project resources
 
 Adapt an [AGENTS.md template](../templates/agents/) for project-specific instructions.
-## Prompt shortcuts
 
-Use `!status` for a short project report, `!status complete` for a detailed
-report, `!commit` for a suggested commit subject, or `!remaining` for remaining
-work. Combine them in one request, for example `!status !commit !remaining`.
-These shortcuts are read-only and activate automatically when requested.
+## ChatGPT commands
+
+After loading the [system prompt](../bootstrap/SYSTEM_PROMPT.md), type `!help`
+to see the available [commands](../bootstrap/skills/COMMANDS.md). A direct
+request activates the command instructions for that conversation. Type the
+commands and replies directly or use native buttons when the interface offers
+them.
+
+- `!status` or `!status short` gives a concise project report. Use
+  `!status complete` for evidence, checks, risks, and decisions. Use Refresh
+  when available or repeat the request to get a fresh report.
+- `!commit` suggests a commit subject. Under NO_GIT it uses known changes from
+  conversation context, task reports, supplied diffs, or direct file inspection.
+- `!remaining` lists work and checks needed to finish the agreed scope.
+- `!go` works like conversational GO. Use it after ChatGPT has made one explicit,
+  unambiguous execution proposal that is still awaiting approval.
+- `!abort` lists visible active executions using supported read-only status
+  commands. If several could belong to the conversation, select one when asked.
+  Confirm the identified target and action with `Y` or decline with `N` when
+  prompted, even if there is only one matching target. With no match, nothing is
+  stopped. The kit can cancel a specific pending quota retry with its full task
+  ID. For running workers and batches the kit has no general targeted stop
+  command. ChatGPT checks the outcome before reporting a stop and never rolls
+  back work.
+
+For example, type `!status complete !commit !remaining` for a detailed report,
+a commit subject, and a list of remaining work in that order. These reports
+are read-only and remain available under NO_GIT. Refresh and cancellation
+verification never start automatic polling.

@@ -1,0 +1,28 @@
+{
+  "version": 4,
+  "max_parallel": 2,
+  "tasks": [
+    {
+      "id": "A1",
+      "project": "/home/codex/few-astrolabe-server",
+      "prompt": "Implement approved vacation countdown calendar rules in server only. Read AGENTS.md and relevant specs. Effective vacation is a maximal contiguous run of known nonworking civil dates (weekends, public holidays, rest and WISH/CONSTRAINT leave) containing at least one actual leave date; extend both ends, including preceding weekends/holidays; ordinary weekends/holidays alone are not vacations. Return is first known working day after run. Preserve unknown-year safety, Paris civil dates, existing J30 upcoming horizon, privacy, cache, API shape and unrelated notices. For both countdowns use days 2–13, complete weeks floor(days/7) from 14, Demain at J1 (avoid duplicate tomorrow notice; preserve holiday precedence without losing effective vacation information), hide relevant countdown at J0. Preserve existing French label conventions. Coordinate via canonical specs; A2 will adapt WWW. Add focused boundary, holiday, bridging, unknown year, DST tests; run applicable offline checks and update specs/AGENTS as needed. NO_GIT: no git discovery or commands, commits/push/deploy/live providers, no sibling edits or inspection required. No runtime secrets. Report actual results and blockers."
+    },
+    {
+      "id": "B",
+      "project": "/home/codex/few-astrolabe-www",
+      "prompt": "Implement approved Touch Pulse only. Read AGENTS.md and relevant specs. Global nonblocking overlay pointer-events:none; immediate primary touch pointerdown at coordinates; central 9px dot, two concentric CSS animated rings #609bd5, cycle 1.2s, scale .2 to 1.7, opacity .85 to 0, offset .6s, cubic-bezier(.15,.65,.25,1). Keep during actual associated processing, fade at completion, bounded safety timeout; choose and document reasonable minimal visible duration, timeout, cancellation, repeated touches, noninteractive touches, scroll/gesture handling and explicit async lifecycle, avoiding unrelated background polling and false completion claims. Configurable using existing frontend configuration mechanisms without server changes; respect prefers-reduced-motion, cleanup and low Pi overhead. Preserve existing kiosk keepalive, autodim, navigation and accessibility. No vacation changes. Add focused tests and specs, run applicable checks. Hardware/browser acceptance remains separate; no deployment. NO_GIT: no git discovery or commands, no commits/push, no sibling edits or inspection. No new framework. Report decisions and blockers."
+    },
+    {
+      "id": "A2",
+      "project": "/home/codex/few-astrolabe-www",
+      "depends_on": [
+        "A1",
+        "B"
+      ],
+      "repositories_ro": [
+        "few-astrolabe-server"
+      ],
+      "prompt": "Read AGENTS.md and canonical server vacation specs and implementation (server strictly RO). Integrate approved countdown rules with WWW only as necessary: 14+ complete weeks, 2–13 days, J1 Demain, J0 hidden; effective contiguous nonworking period containing actual leave, return first working day, server owns calendar. Remove obsolete 8–13 day conversion and reconcile both countdowns with actual server labels, avoid duplicate notices; preserve other labels, privacy, date guards, polling and Touch Pulse changes. Update tests/specs/AGENTS where needed; run applicable frontend checks. If no changes necessary report evidence. NO_GIT: no git discovery or commands, no commits/push/deploy, no live providers, no server edits. Report actual results and limitations."
+    }
+  ]
+}

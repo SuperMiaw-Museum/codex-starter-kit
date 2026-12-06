@@ -205,3 +205,15 @@ depends on the fields emitted by the installed Codex version.
 Once the human explicitly requests a follow-up, inspect the task's exit status and output, review changes, and run relevant checks before reporting success. Summarize the result, validation performed, and any remaining blockers. Report failures accurately, including incomplete work.
 
 Do not automatically monitor or retrieve results after launching a Codex task.
+
+## Portées d’écriture du runner direct
+
+L’option répétable `--write-scope /DIR` précède la source du prompt. Elle
+utilise la même sémantique que `write_scopes` dans le
+[contrat d’exécution des batches](batch-execution.md). L’absence de l’option
+ou la portée `/` réserve le projet entier. Les chemins déclarés sont
+relatifs au projet principal. Codex garde la racine comme répertoire
+courant et le projet entier comme contexte de lecture. En mode restreint,
+le runner transmet les portées au prompt, y compris lors d’une reprise
+après quota, et saute la détection Git du runner. Les réservations héritées
+par le descripteur historique exigent une portée couvrant le projet entier.

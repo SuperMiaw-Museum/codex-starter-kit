@@ -97,6 +97,9 @@ These settings let Codex execute tasks autonomously without approval prompts or 
 
 If you are unsure how to configure or verify the isolation, ask ChatGPT to help you set up the firewall and test the network boundaries **before** enabling these settings.
 
+See [command restrictions](command-restrictions.md) for optional Codex rules
+and the starter kit's separate authorization rules.
+
 ## Remote Desktop Commander
 
 1. Find and connect **Remote Desktop Commander** in ChatGPT under **Settings → Plugins**.

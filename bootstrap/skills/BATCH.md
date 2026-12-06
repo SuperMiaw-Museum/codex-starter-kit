@@ -8,6 +8,15 @@ Use a batch when multiple tasks can be specified in advance and require no human
 
 Each task needs a unique `id` and **exactly one** of `prompt` (inline text) or `prompt_file` (path to a UTF-8 text file). The task list must not be empty. Relative project and prompt-file paths are resolved relative to the manifest's directory. The project directory must already exist.
 
+Write generated temporary manifests under `/tmp/codex-starter-kit-batches/`
+using unique filenames created by `mktemp`. Set `umask 077`, create the
+directory with mode 0700 if absent, and verify that it is a real directory
+owned by the launching UID with mode 0700 before writing there. Stop if
+that check fails. Keep generated manifests and any generated prompt files
+private (mode 0600) and retain them for postmortem review. Use absolute
+paths for projects and existing prompt files when generating a manifest
+there. Keep permanent user manifests at their existing paths.
+
 For longer instructions, use `"prompt_file": "prompts/implement.txt"` instead of `prompt`. The batch snapshots the prompt contents when it starts; later edits to those files do not change an existing batch.
 
 Keep each task independently understandable. A later task may rely on files created by an earlier one, but it is not automatically a continuation of the same Codex conversation.
@@ -19,7 +28,7 @@ Set `version` to 4 and put `project` on every task. Use `depends_on` for task ID
   "version": 4,
   "max_parallel": 2,
   "tasks": [
-    {"id": "generate", "project": "./api", "prompt_file": "prompts/generate.txt", "repositories_ro": ["schemas"], "repositories_rw": ["shared-types"]},
+    {"id": "generate", "project": "./api", "write_scopes": ["/src/api"], "prompt_file": "prompts/generate.txt", "repositories_ro": ["schemas"], "repositories_rw": ["shared-types"]},
     {"id": "lint", "project": "./frontend", "prompt": "Run the frontend lint checks."},
     {"id": "verify", "project": "./api", "prompt": "Verify that the shared types match the schemas.", "depends_on": ["generate"], "repositories_ro": ["schemas", "shared-types"]}
   ]
@@ -28,7 +37,18 @@ Set `version` to 4 and put `project` on every task. Use `depends_on` for task ID
 
 Declare every authorized external dependency per task using `repositories_ro` for inspection and `repositories_rw` for scoped edits. Omit both arrays or leave them empty for a primary-only task. Use directory basenames under the worker account's HOME and report missing or invalid repositories. Nested handoffs also require explicit modes within the current task's scope. See [Repository access](REPOSITORIES.md).
 
-The manifest limit and the host setting `CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL` each default to 1. The host setting coordinates batch supervisors under the same account and lock directory. Active batches must use the same host setting. Direct runs and batches share resource locks and fences.
+The manifest's `max_parallel` defaults to 1. Direct runs and batch tasks
+share the host setting `CODEX_STARTER_KIT_HOST_MAX_PARALLEL`, which defaults
+to 8 per UID and coordination directory. Concurrent launchers must agree
+on the host cap. See [Host parallelism](../../docs/advanced-usage.md#host-parallelism)
+for contention and migration behavior.
+
+Declare `write_scopes` only when the task can confine its primary-project writes
+to the listed directories. Use a nonempty array of paths rooted at the primary
+project. Omission or `["/"]` reserves the whole project. Tasks retain the whole
+project as read context and start at its root. Scoped tasks skip Git commands
+and discovery. Root-level file edits require `"/"`. See
+[Primary project write scopes](../../docs/advanced-usage.md#primary-project-write-scopes).
 
 ## Run and inspect
 
@@ -54,6 +74,7 @@ Batch state is stored under `~/.codex-starter-kit-batches/<id>/`, separately fro
 | Result | Meaning | What to do |
 | --- | --- | --- |
 | `succeeded` | Task completed successfully, with a verified receipt. | No action needed. |
+| `running` | The batch worker is verified alive and a receipt has yet to appear. | Wait for the worker and check status again. |
 | `pending` | Task has not been started. | Use `resume` if its dependencies succeeded and the batch has no failed or ambiguous attempts. |
 | `failed` | A task ended with a confirmed failure or cancellation. | Inspect the project and output; create a **new manifest** for the remaining work. |
 | `unknown` | An attempt was started, but its outcome cannot be established safely. | Inspect the project, running processes, and receipts before planning a new batch. Never assume the task did nothing. |
@@ -66,9 +87,9 @@ If a task failed or is unknown, first review its partial edits. When it is safe 
 
 ## Scope and limitations
 
-The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task reserves its primary project for writing and applies the common HOME and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected repository names, canonical roots, effective modes, and identities. Resume reuses the saved declarations and checks the current bindings and root identities before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
+The batch holds the union of its tasks' resources across task boundaries, using the strongest requested mode for each root. Each task declares its primary-project write scope and applies the common HOME and mode rules. A writable external dependency can prevent otherwise independent tasks from overlapping. The batch saves each task's selected repository names, canonical roots, effective modes, and identities. Resume reuses the saved declarations and checks the current bindings and root identities before continuing pending tasks. A resource change detected before execution stops the affected task before Codex starts. An unconfirmed descendant can leave a protective fence. See [Repository access](REPOSITORIES.md).
 
-This is **not a security sandbox**: another terminal, an external Codex launcher, or a process with the same user permissions can still modify the files. Do not run unrelated tasks against the project while its batch is active.
+This is **not a security sandbox**: another terminal, an external Codex launcher, or a process with the same user permissions can still modify the files. Use cooperating launchers and declare compatible scopes for concurrent work.
 
 Batches use direct mode. Ambiguous nested roots, linked Git worktrees and unsupported mount layouts are refused. RO expresses cooperation among launchers and does not enforce filesystem permissions.
 

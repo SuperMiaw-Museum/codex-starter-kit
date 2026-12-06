@@ -22,6 +22,22 @@ if '--help' in sys.argv:
     raise SystemExit(0)
 body, separator, scope = sys.stdin.read().partition('Repository access for this mission (canonical paths and modes): ')
 assert separator
+scoped = scope.partition('Primary project write scopes: ')[2]
+if scoped:
+    declared, _ = json.JSONDecoder().raw_decode(scoped)
+    control = Path(os.environ['SCOPE_TEST_CONTROL'])
+    assert Path.cwd() == Path(os.environ['SCOPE_TEST_PROJECT'])
+    prompt = body.strip()
+    (control / (prompt + '.scopes')).write_text(json.dumps(declared))
+    if prompt.startswith('create'):
+        for directory in declared:
+            (Path.cwd() / directory[1:]).mkdir(parents=True, exist_ok=True)
+    if prompt.startswith(('wait',)):
+        (control / (prompt + '.supervisor')).write_text(str(os.getppid()))
+        deadline = time.monotonic() + 7
+        while not (control / (prompt + '.release')).exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    raise SystemExit(0)
 Path('scope').write_text(scope.splitlines()[0])
 prompt = body.strip()
 if any(target.endswith(('.lock', '.active')) for fd in Path('/proc/self/fd').iterdir()
@@ -74,13 +90,18 @@ class BatchCliTests(unittest.TestCase):
         executable = self.root / 'codex'
         executable.write_text(FAKE_CODEX)
         executable.chmod(0o755)
-        git_stub = self.root / 'git'
-        git_stub.write_text('#!/bin/sh\nexit 1\n')
-        git_stub.chmod(0o755)
+        runner = self.internal / 'run_codex.py'
+        source = runner.read_text()
+        git_probe = "        if probe(['git', 'rev-parse', '--show-toplevel'], project, env, cancelled) is None:"
+        self.assertIn(git_probe, source)
+        runner.write_text(source.replace(git_probe + "\n            command.append('--skip-git-repo-check')",
+                                         "        command.append('--skip-git-repo-check')"))
         self.env = {'HOME': str(self.home), 'PATH': f'{self.root}:/usr/bin:/bin',
                     'CODEX_STARTER_KIT_NOTIFY_METADATA': '1',
-                    'CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL': '2',
+                    'CODEX_STARTER_KIT_HOST_MAX_PARALLEL': '2',
                     'CODEX_STARTER_KIT_LIVE_INSPECT': '1'}
+        self.env['SCOPE_TEST_CONTROL'] = str(self.root)
+        self.env['SCOPE_TEST_PROJECT'] = str(self.project)
         self.store = self.home / '.codex-starter-kit-batches'
         self.other = self.home / 'other'
         self.third = self.home / 'third'
@@ -148,7 +169,7 @@ if prompt.startswith('wait'):
 
     def test_quota_wait_keeps_batch_slot_and_locks_until_same_session_resumes(self):
         gate = self.quota_fixture(0)
-        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
         child = self.start(('first', 'alias', dict(prompt='quota', repositories_rw=['third'])),
                            ('next', 'alias', 'dependent', ['first']))
         self.batch_id(child.stdout.readline())
@@ -220,6 +241,7 @@ if prompt.startswith('wait'):
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux unavailable')
     def test_quota_wait_is_visible_and_resumes_in_the_live_pane(self):
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
         gate = self.quota_fixture(0)
         self.link('extra', self.third)
         command = [str(self.orchestration / 'run-codex.sh'), str(self.project),
@@ -239,6 +261,9 @@ if prompt.startswith('wait'):
                     break
                 time.sleep(0.02)
             self.assertIn('Waiting for Codex', pane.stdout)
+            blocked = self.manual('other')
+            self.assertEqual(blocked.returncode, 75, blocked.stderr)
+            self.assertIn('all 1 host slots occupied', blocked.stderr)
         finally:
             gate.touch()
         stdout, stderr = child.communicate(timeout=8)
@@ -354,15 +379,122 @@ if prompt.startswith('wait'):
         return proc
 
     def release_waits(self):
-        for directory in (self.project, self.other, self.third):
+        for directory in (self.root, self.project, self.other, self.third):
             for marker in directory.glob('wait*.supervisor'):
                 marker.with_suffix('.release').touch()
 
-    def manual(self, project, *options):
-        return subprocess.run([str(self.orchestration / 'run-codex.sh'), str(project), *options,
-                               '--task', 'manual'], cwd=self.root,
-                              env=dict(self.env, CODEX_STARTER_KIT_LIVE_INSPECT='0'),
-                              capture_output=True, text=True, timeout=10)
+    def manual(self, project, *options, background=False, prompt='manual'):
+        command = [str(self.orchestration / 'run-codex.sh'), str(project), *options,
+                   '--task', prompt]
+        settings = dict(cwd=self.root, env=dict(self.env, CODEX_STARTER_KIT_LIVE_INSPECT='0'),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if background:
+            child = subprocess.Popen(command, **settings)
+            self.addCleanup(self.clean_child, child)
+            return child
+        return subprocess.run(command, **settings, timeout=10)
+
+    def admission_clock(self, acquisition, timeout):
+        """Pause the selected acquisition and advance only its retry clock."""
+        lock_file = self.internal / 'project_lock.py'
+        with lock_file.open('a') as source:
+            source.write(f"""
+
+_real_time = time
+_admission = resource_admission
+_gate = Path({str(self.root)!r})
+_acquisitions = 0
+
+
+def _wait_for_gate(name):
+    deadline = _real_time.monotonic() + 8
+    while not (_gate / name).exists():
+        assert _real_time.monotonic() < deadline, name
+        _real_time.sleep(0.01)
+
+
+class _Clock:
+    ticks = 0
+
+    def monotonic(self):
+        return self.ticks / 20
+
+    def sleep(self, duration):
+        assert abs(duration - 0.05) < 1e-9, duration
+        self.ticks += 1
+        if self.ticks == 1:
+            (_gate / 'admission-retried').touch()
+            if not {timeout!r}:
+                _wait_for_gate('admission-released')
+        if self.ticks == 300:
+            (_gate / 'admission-deadline').touch()
+
+
+@contextmanager
+def resource_admission(directory):
+    global _acquisitions, time
+    _acquisitions += 1
+    if _acquisitions != {acquisition}:
+        with _admission(directory) as fd:
+            yield fd
+        return
+    (_gate / 'admission-ready').touch()
+    _wait_for_gate('admission-held')
+    time = _Clock()
+    try:
+        with _admission(directory) as fd:
+            yield fd
+    finally:
+        time = _real_time
+""")
+
+    def check_admission_contention(self, entry, timeout):
+        self.admission_clock(2 if entry == 'batch reservation' else 1, timeout)
+        if entry == 'direct':
+            child = self.manual(self.project, background=True)
+        else:
+            child = self.batch('run', self.manifest(('a', 'project', 'batch')), background=True)
+        self.wait_for(self.root / 'admission-ready')
+        directory, = (self.root / 'locks').iterdir()
+        mutex = directory / 'resource-admission'
+        with os.fdopen(os.open(mutex, os.O_CREAT | os.O_RDWR, 0o600), 'r+b') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (self.root / 'admission-held').touch()
+            self.wait_for(self.root / 'admission-retried')
+            self.assertFalse((self.project / 'order').exists())
+            self.assertFalse(self.store.exists())
+            if timeout:
+                stdout, stderr = child.communicate(timeout=8)
+                self.assertEqual(child.returncode, 75, (stdout, stderr))
+                self.assertEqual(stderr.strip(), 'BUSY: resource admission timeout after 15 seconds')
+                self.assertTrue((self.root / 'admission-deadline').exists())
+        if timeout:
+            self.assertFalse((self.project / 'order').exists())
+            self.assertFalse(self.store.exists())
+        else:
+            (self.root / 'admission-released').touch()
+            stdout, stderr = child.communicate(timeout=8)
+            self.assertEqual(child.returncode, 0, (stdout, stderr))
+            self.assertEqual((self.project / 'order').read_text(),
+                             'manual\n' if entry == 'direct' else 'batch\n')
+
+    def test_direct_admission_timeout(self):
+        self.check_admission_contention('direct', timeout=True)
+
+    def test_direct_admission_after_release(self):
+        self.check_admission_contention('direct', timeout=False)
+
+    def test_batch_host_policy_admission_timeout(self):
+        self.check_admission_contention('batch policy', timeout=True)
+
+    def test_batch_host_policy_admission_after_release(self):
+        self.check_admission_contention('batch policy', timeout=False)
+
+    def test_batch_resource_admission_timeout(self):
+        self.check_admission_contention('batch reservation', timeout=True)
+
+    def test_batch_resource_admission_after_release(self):
+        self.check_admission_contention('batch reservation', timeout=False)
 
     def report(self, batch_id):
         report = self.batch('status', batch_id)
@@ -489,6 +621,111 @@ if prompt.startswith('wait'):
                                                             parallel=cap)).returncode, 2)
         self.assertFalse(self.store.exists())
 
+    def test_scoped_union_and_internal_waits(self):
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '3'
+        child = self.start(
+            ('parent', 'project', dict(prompt='wait-parent', write_scopes=['/tree', '/tree/child'])),
+            ('child', 'alias', dict(prompt='child', write_scopes=['/tree/child'])),
+            ('sibling', 'project', dict(prompt='wait-sibling', write_scopes=['/treehouse'])),
+            ('later', 'project', dict(prompt='create-later', write_scopes=['/future/path']), ['parent']))
+        self.wait_for(self.root / 'wait-parent.supervisor')
+        self.wait_for(self.root / 'wait-sibling.supervisor')
+        self.assertEqual(json.loads((self.root / 'wait-parent.scopes').read_text()), ['/tree'])
+        self.assertFalse((self.root / 'child.scopes').exists())
+        for scope in ('/tree/child', '/future', '/'):
+            refused = self.manual('alias', '--write-scope', scope)
+            self.assertEqual(refused.returncode, 75, refused.stderr)
+            self.assertIn('requested scope', refused.stderr)
+            self.assertIn('reserved scope', refused.stderr)
+        allowed = self.manual('alias', '--write-scope', '/independent')
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        (self.root / 'wait-parent.release').touch()
+        (self.root / 'wait-sibling.release').touch()
+        stdout, stderr = child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0, (stdout, stderr))
+        self.assertRegex(stderr, r'WAITING: batch .* task child on task parent')
+        self.assertTrue((self.project / 'future/path').is_dir())
+
+    def test_scope_validation_rejects_files_links_and_invalid_declarations(self):
+        (self.project / 'file').touch()
+        (self.project / 'link').symlink_to(self.other)
+        (self.project / 'alias').symlink_to(self.project / 'missing')
+        for scopes in (None, [], '/tree', ['/../escape'], ['/./tree'], ['tree'],
+                       ['/file'], ['/link/future'], ['/alias'], ['/.git/objects']):
+            with self.subTest(scopes=scopes):
+                manifest = self.manifest(('a', 'project', dict(prompt='never', write_scopes=scopes)))
+                self.assertEqual(self.batch('run', manifest).returncode, 2)
+        self.assertFalse(self.store.exists())
+        for scope in ('/link', '/file', '/../outside'):
+            self.assertEqual(self.manual('project', '--write-scope', scope).returncode, 2)
+
+    def test_scoped_parent_crash_and_resume_after_materialization(self):
+        child = self.start(
+            ('a', 'project', dict(prompt='wait-create', write_scopes=['/tree'])),
+            ('b', 'alias', dict(prompt='create-child', write_scopes=['/tree/child']), ['a']))
+        self.wait_for(self.root / 'wait-create.supervisor')
+        batch_id, = os.listdir(self.store)
+        child.kill()
+        child.wait(timeout=5)
+        self.assertEqual(self.batch('resume', batch_id).returncode, 75)
+        self.assertEqual(self.manual('project', '--write-scope', '/tree/child').returncode, 75)
+        (self.project / 'tree').mkdir()
+        (self.root / 'wait-create.release').touch()
+        child.communicate(timeout=10)
+        result = self.batch('resume', batch_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.project / 'tree/child').is_dir())
+
+    def test_scoped_resume_refuses_replaced_existing_ancestor(self):
+        ancestor = self.project / 'tree'
+        ancestor.mkdir()
+        child = self.start(
+            ('a', 'project', dict(prompt='wait-first', write_scopes=['/first'])),
+            ('b', 'project', dict(prompt='create-child', write_scopes=['/tree/child']), ['a']))
+        self.wait_for(self.root / 'wait-first.supervisor')
+        batch_id, = os.listdir(self.store)
+        child.kill()
+        child.wait(timeout=5)
+        (self.root / 'wait-first.release').touch()
+        child.communicate(timeout=10)
+        ancestor.rename(self.project / 'original')
+        ancestor.mkdir()
+        result = self.batch('resume', batch_id)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse((ancestor / 'child').exists())
+
+    def test_whole_project_external_read_conflicts_with_scoped_writer(self):
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '3'
+        child = self.start(
+            ('writer', 'project', dict(prompt='wait-writer', write_scopes=['/tree'])),
+            ('reader', 'other', dict(prompt='read', repositories_ro=['project'])))
+        self.wait_for(self.root / 'wait-writer.supervisor')
+        self.assertFalse((self.other / 'order').exists())
+        self.assertEqual(self.manual('third', '--repo-ro', 'project').returncode, 75)
+        self.assertEqual(self.manual('project', '--write-scope', '/sibling').returncode, 75)
+        (self.root / 'wait-writer.release').touch()
+        stdout, stderr = child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0, (stdout, stderr))
+        self.assertIn('task reader on task writer', stderr)
+        self.assertEqual((self.other / 'order').read_text(), 'read\n')
+
+    def test_scoped_worker_crash_fences_covered_child(self):
+        child = self.start(
+            ('a', 'project', dict(prompt='wait-child', write_scopes=['/tree/child'])),
+            ('b', 'project', dict(prompt='never', write_scopes=['/tree']), ['a']))
+        marker = self.root / 'wait-child.supervisor'
+        self.wait_for(marker)
+        batch_id, = os.listdir(self.store)
+        os.kill(int(marker.read_text()), signal.SIGKILL)
+        child.wait(timeout=5)
+        (self.root / 'wait-child.release').touch()
+        child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 76)
+        self.assertEqual(self.batch('resume', batch_id).returncode, 76)
+        for scope in ('/', '/tree', '/tree/child/grandchild'):
+            self.assertEqual(self.manual('alias', '--write-scope', scope).returncode, 76)
+        self.assertEqual(self.manual('alias', '--write-scope', '/tree/sibling').returncode, 0)
+
     def test_graph_priority_alias_and_skip_blocked_ready_task(self):
         child = self.start(('dependent', 'alias', 'dependent', ['first', 'independent']),
                            ('first', 'project', 'wait-first'), ('blocked', 'alias', 'blocked'),
@@ -514,13 +751,18 @@ if prompt.startswith('wait'):
                             for row in rows))
 
     def test_global_host_cap_and_continuous_reservation(self):
-        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
         first = self.start(('a', 'project', 'wait-first'))
         self.wait_for(self.project / 'wait-first.supervisor')
-        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '2'
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '2'
         incompatible = self.batch('run', self.manifest(('x', 'third', 'never')))
         self.assertEqual(incompatible.returncode, 75, incompatible.stderr)
-        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
+        self.assertIn('active=1, requested=2', incompatible.stderr)
+        self.assertIn('docs/advanced-usage.md', incompatible.stderr)
+        direct = self.manual('third')
+        self.assertEqual(direct.returncode, 75, direct.stderr)
+        self.assertIn('active=1, requested=2', direct.stderr)
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
         second = self.start(('b', 'other', 'wait-second'), ('c', 'third', 'wait-third'))
         deadline = time.monotonic() + 5
         while len(list(self.store.iterdir())) < 2 and time.monotonic() < deadline:
@@ -538,6 +780,67 @@ if prompt.startswith('wait'):
         stdout, stderr = second.communicate(timeout=10)
         self.assertEqual(second.returncode, 0, (stdout, stderr))
 
+    def test_direct_resume_blocks_batch_and_excludes_manual_tracking(self):
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
+        direct = self.manual('project', '--resume', '12345678-1234-1234-1234-123456789abc',
+                             background=True, prompt='wait-direct')
+        self.addCleanup(self.release_waits)
+        self.wait_for(self.project / 'wait-direct.supervisor')
+        batch = self.start(('a', 'other', 'wait-batch'), parallel=3)
+        self.batch_id(batch.stdout.readline())
+        blocked = self.manual('third')
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn('all 1 host slots occupied', blocked.stderr)
+        tracked = subprocess.run(
+            [str(self.orchestration / 'manual-task.sh'), 'start', str(self.third), 'manual tracking'],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(tracked.returncode, 0, tracked.stderr)
+        self.assertFalse((self.other / 'order').exists())
+        self.release_waits()
+        self.assertEqual(direct.communicate(timeout=8)[1].count('START Codex'), 1)
+        self.assertEqual(direct.returncode, 0)
+        self.wait_for(self.other / 'wait-batch.supervisor')
+        self.assertEqual(self.manual('third').returncode, 75)
+        self.release_waits()
+        _, stderr = batch.communicate(timeout=8)
+        self.assertEqual(batch.returncode, 0, stderr)
+        self.assertIn('max_parallel=3 exceeds CODEX_STARTER_KIT_HOST_MAX_PARALLEL=1', stderr)
+        self.assertIn('Effective batch limit=1', stderr)
+        self.assertIn('docs/advanced-usage.md', stderr)
+
+    def test_direct_crash_leaves_codex_holding_slot_and_policy(self):
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
+        direct = self.manual('project', background=True, prompt='wait-direct')
+        self.addCleanup(self.release_waits)
+        self.wait_for(self.project / 'wait-direct.supervisor')
+        direct.kill()
+        direct.wait(timeout=5)
+        blocked = self.manual('other')
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn('all 1 host slots occupied', blocked.stderr)
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '2'
+        blocked = self.batch('run', self.manifest(('a', 'other', 'never')))
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn('active=1, requested=2', blocked.stderr)
+        self.release_waits()
+        direct.communicate(timeout=8)
+        self.assertEqual(self.manual('other').returncode, 0)
+        self.assertEqual(self.manual('project').returncode, 76)
+
+    def test_default_cap_and_retired_configuration(self):
+        del self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL']
+        self.assertEqual(self.manual('project').returncode, 0)
+        self.assertEqual(len(list((self.root / 'locks').glob('*/v2-cap-8'))), 1)
+        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '8'
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '8'
+        for result in (self.manual('other'),
+                       self.batch('run', self.manifest(('a', 'third', 'never')))):
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL is retired', result.stderr)
+            self.assertIn('docs/advanced-usage.md', result.stderr)
+        self.assertFalse((self.other / 'order').exists())
+        self.assertFalse(self.store.exists())
+
     def test_shared_external_and_writer_contention(self):
         repository = self.home / 'z-external'
         repository.mkdir()
@@ -554,11 +857,11 @@ if prompt.startswith('wait'):
         self.assertEqual(self.manual(repository).returncode, 75)
         blocked = self.manual('third', '--repo-rw', 'first')
         self.assertEqual(blocked.returncode, 75, blocked.stderr)
-        self.assertIn(str(repository), blocked.stderr)
+        self.assertIn(f'BUSY: already reserved or running: {repository}', blocked.stderr)
         contender = self.manifest(('c', 'third', dict(prompt='never', repositories_rw=['first'])))
         blocked = self.batch('run', contender)
         self.assertEqual(blocked.returncode, 75, blocked.stderr)
-        self.assertIn(str(repository), blocked.stderr)
+        self.assertIn(f'BUSY: already reserved or running: {repository}', blocked.stderr)
         self.assertEqual(len(list(self.store.iterdir())), 1)
         self.assertEqual(self.manual('third').returncode, 0)
         self.release_waits()
@@ -613,7 +916,24 @@ if prompt.startswith('wait'):
                            ('c', 'third', 'never', ['a']))
         self.wait_for(self.project / 'wait-first.supervisor')
         self.wait_for(self.other / 'order', 'fail')
+        # Keep the first worker blocked until the scheduler reaps the failure.
+        # The scheduler holds the second slot until it observes that worker exit.
+        batch_id, = os.listdir(self.store)
+        self.wait_for(self.store / batch_id / f'{batch_id}-2.json')
+        lock_dir, = (self.root / 'locks').iterdir()
+        with (lock_dir / 'v2-slot-1').open('rb') as slot:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, 'Failed worker still holds its slot')
+                    time.sleep(0.02)
         self.assertIsNone(child.poll())
+        report = self.report(batch_id)
+        self.assertEqual(report['status'], 'failed')
+        self.assertEqual([row['status'] for row in report['tasks']], ['running', 'failed', 'pending'])
         self.release_waits()
         stdout, stderr = child.communicate(timeout=10)
         self.assertEqual(child.returncode, 19, stderr)
@@ -643,11 +963,15 @@ if prompt.startswith('wait'):
         child = self.start(('a', 'project', 'wait-first'), ('b', 'other', 'later', ['a']))
         self.wait_for(self.project / 'wait-first.supervisor')
         batch_id, = os.listdir(self.store)
+        report = self.report(batch_id)
+        self.assertEqual(report['status'], 'running')
+        self.assertEqual([row['status'] for row in report['tasks']], ['running', 'pending'])
         child.kill()
         child.wait(timeout=5)
+        self.assertEqual(self.report(batch_id)['status'], 'running')
         self.assertEqual(self.batch('resume', batch_id).returncode, 75)
         self.assertEqual(self.manual('other').returncode, 75)
-        self.env['CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'] = '1'
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
         challenger = self.batch('run', self.manifest(('c', 'third', 'never')))
         self.assertEqual(challenger.returncode, 75, challenger.stderr)
         self.assertFalse((self.third / 'order').exists())
@@ -661,6 +985,7 @@ if prompt.startswith('wait'):
         self.assertEqual((self.other / 'order').read_text(), 'later\n')
 
     def test_worker_crash_fences_reader_and_retains_session(self):
+        self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
         external = self.home / 'external'
         external.mkdir()
         link = self.link('selected', external)
@@ -670,7 +995,14 @@ if prompt.startswith('wait'):
         self.wait_for(marker)
         batch_id, = os.listdir(self.store)
         self.wait_for(self.store / batch_id / f'{batch_id}-1.json.session')
+        self.assertEqual(self.report(batch_id)['status'], 'running')
         os.kill(int(marker.read_text()), signal.SIGKILL)
+        child.wait(timeout=5)
+        self.assertEqual(self.report(batch_id)['status'], 'unknown')
+        self.assertFalse((self.project / 'wait-first.done').exists())
+        blocked = self.manual('third')
+        self.assertEqual(blocked.returncode, 75, blocked.stderr)
+        self.assertIn('all 1 host slots occupied', blocked.stderr)
         self.release_waits()
         stdout, stderr = child.communicate(timeout=10)
         self.assertEqual(child.returncode, 76, (stdout, stderr))
@@ -683,6 +1015,69 @@ if prompt.startswith('wait'):
         link.unlink()
         self.assertEqual(self.manual(external).returncode, 76)
         self.assertFalse((self.other / 'order').exists())
+
+    def test_worker_record_requires_live_matching_identity(self):
+        child = self.start(('a', 'project', 'wait-first'))
+        marker = self.project / 'wait-first.supervisor'
+        self.wait_for(marker)
+        batch_id, = os.listdir(self.store)
+        path = self.store / batch_id / f'{batch_id}-1.json.worker'
+        original = path.read_text()
+        record = json.loads(original)
+        self.assertEqual(record['pid'], int(marker.read_text()))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.report(batch_id)['status'], 'running')
+        path.unlink()
+        self.assertEqual(self.report(batch_id)['status'], 'unknown')  # Legacy claim.
+        path.symlink_to(path.with_suffix('.started'))
+        self.assertEqual(self.report(batch_id)['status'], 'unknown')
+        path.unlink()
+        path.touch(mode=0o600)
+        with subprocess.Popen(['/bin/true']) as zombie:
+            os.waitid(os.P_PID, zombie.pid, os.WEXITED | os.WNOWAIT)
+            columns = Path(f'/proc/{zombie.pid}/stat').read_bytes().rsplit(b')', 1)[1].split()
+            self.assertEqual(columns[0], b'Z')
+            for invalid in (
+                dict(record, start_ticks=record['start_ticks'] + 1),  # PID reuse.
+                dict(record, boot_id='00000000-0000-0000-0000-000000000000'),
+                dict(record, pid=zombie.pid, start_ticks=int(columns[19])),
+                dict(record, pid=True),
+                dict(record, task_id='foreign'),
+            ):
+                with self.subTest(record=invalid):
+                    path.write_text(json.dumps(invalid))
+                    self.assertEqual(self.report(batch_id)['status'], 'unknown')
+        path.write_text(original)
+        path.chmod(0o644)
+        self.assertEqual(self.report(batch_id)['status'], 'unknown')
+        path.chmod(0o600)
+        self.release_waits()
+        child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0)
+        self.assertEqual(self.report(batch_id)['status'], 'succeeded')
+        path.unlink()
+        self.assertEqual(self.report(batch_id)['status'], 'succeeded')
+
+    def test_receipt_published_during_worker_probe_takes_priority(self):
+        module = self.internal / 'batch_scheduler.py'
+        source = module.read_text()
+        probe = '            running = attempt.worker_is_live()\n'
+        self.assertIn(probe, source)
+        module.write_text(source.replace(probe, probe + f"""
+            if running:
+                Path({str(self.project / 'wait-first.release')!r}).touch()
+                deadline = time.monotonic() + 5
+                while not attempt.receipt.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+"""))
+        child = self.start(('a', 'project', 'wait-first'))
+        self.wait_for(self.project / 'wait-first.supervisor')
+        batch_id, = os.listdir(self.store)
+        report = self.report(batch_id)
+        self.assertEqual(report['status'], 'succeeded')
+        self.assertEqual(report['tasks'][0]['result']['exit_code'], 0)
+        child.communicate(timeout=10)
+        self.assertEqual(child.returncode, 0)
 
     def test_incomplete_receipt_is_unknown(self):
         result = self.batch('run', self.manifest(('a', 'project', 'first')))

@@ -75,16 +75,24 @@ def batch_supervisor(directory):
         os.close(fd)
 
 
+def covered_resources(snapshots, union):
+    for snapshot in snapshots.values():
+        for path, info in project_lock.execution_resources(snapshot['roots']).items():
+            if union.get(path) != info:
+                yield path, info
+
+
 def execute_batch(directory, manifest, cancelled):
-    cap = batch_scheduler.host_cap()
+    cap = project_lock.host_cap()
     if directory is None:
         resources = batch_scheduler.snapshot_resources(manifest, check_project)
         initial = dict(batch_id='0' * 32, manifest=manifest, resources=resources)
         if len((json.dumps(initial) + '\n').encode('utf-8')) > MAX_STATE:
             raise ValueError('Batch snapshot exceeds size limit')
         union = union_resources(resources)
-        with project_lock.lock_directory() as lock_dir, batch_scheduler.host_policy(lock_dir, cap) as policy:
-            with project_lock.reserve_resources(union) as reservations:
+        with project_lock.lock_directory() as lock_dir, project_lock.host_policy(lock_dir, cap) as policy:
+            with project_lock.reserve_resources(
+                    union, covered=covered_resources(resources, union)) as reservations:
                 if cancelled():
                     return 128 + cancelled()
                 directory, state = create_batch(manifest, resources)
@@ -103,11 +111,13 @@ def execute_batch(directory, manifest, cancelled):
             return 128 + cancelled() if cancelled() else 0
         manifest = state['manifest']
         resources = batch_scheduler.snapshot_resources(manifest, check_project)
-        if resources != state['resources']:
+        if not all(project_lock.verify_snapshot(state['resources'][name], snapshot)
+                   for name, snapshot in resources.items()):
             raise ValueError('Repository resources changed since the batch snapshot')
-        union = union_resources(resources)
-        with project_lock.lock_directory() as lock_dir, batch_scheduler.host_policy(lock_dir, cap) as policy:
-            with project_lock.reserve_resources(union) as reservations:
+        union = union_resources(state['resources'])
+        with project_lock.lock_directory() as lock_dir, project_lock.host_policy(lock_dir, cap) as policy:
+            with project_lock.reserve_resources(
+                    union, covered=covered_resources(state['resources'], union)) as reservations:
                 return batch_scheduler.schedule(
                     directory, state, batch_fd, reservations, union, cap, policy, lock_dir, cancelled)
 
@@ -132,11 +142,14 @@ def main(argv=None):
         load_batch(directory)
         with run_codex.handled_signals() as cancelled:
             return execute_batch(directory, None, cancelled)
+    except project_lock.AdmissionTimeout as error:
+        print(f'BUSY: {error}', file=sys.stderr)
+        return project_lock.BUSY_EXIT
     except project_lock.ProjectBusy as error:
         print(f'BUSY: already reserved or running: {error}', file=sys.stderr)
         return project_lock.BUSY_EXIT
-    except project_lock.ProjectUnknown:
-        print(f'UNKNOWN: resource fenced after unconfirmed execution: {target}', file=sys.stderr)
+    except project_lock.ProjectUnknown as error:
+        print(f'UNKNOWN: resource fenced after unconfirmed execution: {error or target}', file=sys.stderr)
         return project_lock.UNKNOWN_EXIT
     except (OSError, ValueError, RuntimeError) as error:
         print(f'Batch: {error}', file=sys.stderr)

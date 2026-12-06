@@ -64,7 +64,7 @@ def normalize_manifest(manifest, base, snapshot=False):
     for task in tasks:
         if (not isinstance(task, dict) or not {'id', 'project'} <= task.keys()
                 or task.keys() - {'id', 'project', 'prompt', 'prompt_file', 'depends_on',
-                                  'repositories_ro', 'repositories_rw'}):
+                                  'repositories_ro', 'repositories_rw', 'write_scopes'}):
             raise ValueError('Invalid batch task keys')
         name = task['id']
         if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', name):
@@ -93,6 +93,8 @@ def normalize_manifest(manifest, base, snapshot=False):
         normalized.append(dict(id=name, project=project, prompt=prompt, depends_on=deps,
                                repositories_ro=[name for name, mode in repositories.items() if mode == 'ro'],
                                repositories_rw=[name for name, mode in repositories.items() if mode == 'rw']))
+        if 'write_scopes' in task:
+            normalized[-1]['write_scopes'] = project_lock.normalize_scopes(task['write_scopes'])
         graph[name] = deps
     for name, deps in graph.items():
         if not graph.keys() >= set(deps):
@@ -117,16 +119,26 @@ def task_prompt(task, base, snapshot):
     return prompt
 
 
-def union_resources(resources):
-    union = {}
-    for group in resources.values():
+def union_resources(groups):
+    roots = {}
+    resources = {}
+    for group in groups.values():
         for path, record in group['roots'].items():
-            if path in union and record['identity'] != union[path]['identity']:
+            if path in roots and record['identity'] != roots[path]['identity']:
                 raise ValueError(f'Resource identity changed: {path}')
-            if path not in union or record['mode'] == 'rw':
-                union[path] = record
-    project_lock.validate_roots(union)
-    return union
+            roots[path] = record
+        for path, record in project_lock.execution_resources(group['roots']).items():
+            if path in resources and not (
+                    project_lock.identity_matches(resources[path]['identity'], record['identity'])
+                    or project_lock.identity_matches(record['identity'], resources[path]['identity'])):
+                raise ValueError(f'Resource identity changed: {path}')
+            if path not in resources or record['mode'] == 'rw':
+                resources[path] = record
+    project_lock.validate_roots(roots)
+    return {path: record for path, record in resources.items()
+            if not any(str(parent) in resources and
+                       (record['mode'] == 'ro' or resources[str(parent)]['mode'] == 'rw')
+                       for parent in Path(path).parents)}
 
 
 def validate_state(directory, state):
@@ -157,12 +169,29 @@ def validate_state(directory, state):
             raise ValueError('Invalid repository bindings')
         for name, record in group.items():
             path = Path(name)
+            scopes = task.get('write_scopes', ['/']) if name == project else ['/']
+            fields = {'mode', 'identity'} if scopes == ['/'] else {'mode', 'identity', 'scopes'}
             if (not path.is_absolute() or str(path) != name or '..' in path.parts or '\0' in name
-                    or not isinstance(record, dict) or record.keys() != {'mode', 'identity'}
+                    or not isinstance(record, dict) or record.keys() != fields
                     or record['mode'] not in ('rw', 'ro')
                     or (name == project and record['mode'] != 'rw')
-                    or not project_lock.valid_identity(record['identity'])):
+                    or not project_lock.valid_identity(record['identity'])
+                    or project_lock.MISSING_DIRECTORY in record['identity']):
                 raise ValueError('Invalid resource snapshot entry')
+            if scopes != ['/']:
+                scope_records = record['scopes']
+                if (len(record['identity']) != len(path.parts) or not isinstance(scope_records, dict)
+                        or scope_records.keys() != set(scopes)):
+                    raise ValueError('Invalid write scope snapshot')
+                for scope, identity in scope_records.items():
+                    depth = len(Path(scope).parts) - 1
+                    if (not project_lock.valid_identity(identity)
+                            or len(identity) != len(record['identity']) + depth
+                            or identity[depth:] != record['identity']
+                            or any(pair != project_lock.MISSING_DIRECTORY and
+                                   project_lock.MISSING_DIRECTORY in identity[index + 1:]
+                                   for index, pair in enumerate(identity[:depth]))):
+                        raise ValueError('Invalid write scope identity')
         if any(group[path]['mode'] != repositories[name] for name, path in bindings.items()):
             raise ValueError('Repository bindings do not match declared modes')
     union_resources(resources)
@@ -234,6 +263,18 @@ class RunResult:
 SESSION_PATTERN = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
 
+def worker_identity(pid):
+    boot_id = project_lock.boot_id().decode('ascii').strip()
+    # comm can contain spaces, parentheses and non-UTF-8 bytes.
+    prefix, _, suffix = Path(f'/proc/{pid}/stat').read_bytes().rpartition(b')')
+    columns = suffix.split()
+    if (not prefix.startswith(f'{pid} ('.encode('ascii')) or len(columns) < 20
+            or columns[0] not in (b'R', b'S', b'D', b'T', b't', b'W', b'I', b'P', b'K')
+            or not columns[19].isdigit()):
+        raise ValueError('Unverifiable Linux worker identity')
+    return dict(pid=pid, start_ticks=int(columns[19]), boot_id=boot_id)
+
+
 @dataclass(frozen=True)
 class Attempt:
     attempt_id: str
@@ -258,6 +299,27 @@ class Attempt:
     @property
     def claim_path(self):
         return self.receipt.with_name(self.receipt.name + '.started')
+
+    @property
+    def worker_path(self):
+        return self.receipt.with_name(self.receipt.name + '.worker')
+
+    def publish_worker(self):
+        write_state(self.worker_path, dict(self.identity, **worker_identity(os.getpid())))
+
+    def worker_is_live(self):
+        try:
+            record = self.read_record(self.worker_path)
+            if record is None:
+                return False
+            pid, ticks, boot_id = (record[key] for key in ('pid', 'start_ticks', 'boot_id'))
+            if (type(pid) is not int or not 0 < pid < 2**31
+                    or type(ticks) is not int or not 0 <= ticks < 2**64
+                    or not isinstance(boot_id, str) or not SESSION_PATTERN.fullmatch(boot_id)):
+                return False
+            return record == dict(self.identity, **worker_identity(pid))
+        except (OSError, ValueError):
+            return False
 
     def claim(self):
         if os.path.lexists(self.receipt):
@@ -296,6 +358,8 @@ class Attempt:
             keys.add('result')
         elif path == self.session_path:
             keys.add('session_id')
+        elif path == self.worker_path:
+            keys.update(('pid', 'start_ticks', 'boot_id'))
         if record.keys() != keys:
             raise ValueError('Invalid attempt record fields')
         return record

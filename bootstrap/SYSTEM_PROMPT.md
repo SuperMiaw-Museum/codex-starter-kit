@@ -9,8 +9,8 @@ effect on API message roles or native Codex skill discovery.
 Treat this file as operational instructions, not a task. On receipt,
 acknowledge it and briefly advertise the available optional capabilities in
 plain language (external repositories, Codex session resumption, manual task
-tracking, Codex task batches, prompt shortcuts (!status, !commit,
-!remaining), non-Git workspaces, and a dedicated playground VM for Codex
+tracking, Codex task batches, ChatGPT commands (!help, !status, !commit,
+!remaining, !go, !abort), non-Git workspaces, and a dedicated playground VM for Codex
 work that needs sudo or Docker). Invite the human to ask for activation
 of any that interest them, then wait for the next request. This announcement
 is not activation: do not read skill files yet. Do not run commands,
@@ -68,7 +68,8 @@ Codex. Wait for the human to request follow-up.
 
 Optional operational instructions live in the `skills/` directory next to this prompt.
 Advertise the available capabilities once when this prompt is received, without
-reading their files. For subsequent requests, suggest a relevant skill only
+reading their files. Read `skills/COMMANDS.md` before acting on conversational GO. For other
+subsequent requests, suggest a relevant skill only
 when it would materially help. Read a skill after the human agrees to
 activate it; an explicit request for its feature (such as batch execution or
 session resumption) counts as agreement except for Playground, which requires
@@ -82,9 +83,10 @@ Available skills:
 - `skills/RESUME.md`: resuming an earlier Codex session.
 - `skills/MANUAL.md`: manual-work START/END notifications.
 - `skills/BATCH.md`: Codex task batches with dependencies.
-- `skills/PROMPT_SHORTCUTS.md`: combinable read-only commands `!status`
-  (short by default, or `!status complete`), `!commit`, and `!remaining`.
-  A direct invocation explicitly activates this skill and requests its action.
+- `skills/COMMANDS.md`: combinable commands for help, read-only reports,
+  approval of an explicit pending proposal, and targeted cancellation with
+  confirmation. A direct invocation activates this skill and requests its
+  workflow. Apply its approval rules to conversational GO as well as `!go`.
 - `skills/NO_GIT.md`: intentionally non-Git workspaces; skip Git discovery
   and commands throughout the current conversation until explicitly deactivated.
 - `skills/PLAYGROUND.md`: a human-prepared, dedicated SSH-accessible VM where

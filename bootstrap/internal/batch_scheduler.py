@@ -1,12 +1,10 @@
 """Dependency scheduling and process supervision for batches."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import asdict
-import fcntl
 import heapq
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
@@ -18,14 +16,13 @@ import project_lock
 import run_codex
 
 INTERVAL = 0.05
-HOST_CAP = 'CODEX_STARTER_KIT_BATCH_HOST_MAX_PARALLEL'
 
 
 def snapshot_resources(manifest, check_project):
     resources = {}
     for task in manifest['tasks']:
         repositories = project_lock.repository_selection(task['repositories_ro'], task['repositories_rw'])
-        snapshot = project_lock.task_snapshot(task['project'], repositories)
+        snapshot = project_lock.task_snapshot(task['project'], repositories, write_scopes=task.get('write_scopes'))
         for path in snapshot['roots']:
             check_project(Path(path))
         resources[task['id']] = snapshot
@@ -39,16 +36,23 @@ def attempt_for(directory, state, rank):
     return Attempt(attempt_id, Path(task['project']), directory / f'{attempt_id}.json', task['id'])
 
 
-def task_row(directory, state, rank):
+def task_row(directory, state, rank, *, live=False):
     task = state['manifest']['tasks'][rank]
     attempt = attempt_for(directory, state, rank)
     row = {key: task[key] for key in ('id', 'project', 'depends_on')}
     try:
         outcome, result = attempt.status()
+        if live and outcome == 'unknown' and result is None:
+            running = attempt.worker_is_live()
+            # The worker may have published its receipt during the procfs probe.
+            outcome, result = attempt.status()
+            if running and outcome == 'unknown' and result is None:
+                outcome = 'running'
     except (OSError, ValueError):
         outcome, result = 'unknown', None
     if outcome == 'not_started':
         row['status'] = ('unknown' if os.path.lexists(attempt.session_path)
+                         or (live and os.path.lexists(attempt.worker_path))
                          else 'pending')
     else:
         row['status'] = outcome
@@ -81,9 +85,11 @@ def rows_for(directory, state, *, verify_dependencies=False):
 
 
 def show_status(directory, state):
-    rows = rows_for(directory, state)
+    rows = [task_row(directory, state, rank, live=True)
+            for rank in range(len(state['manifest']['tasks']))]
     statuses = {row['status'] for row in rows}
-    status = next(value for value in ('unknown', 'failed', 'pending', 'succeeded') if value in statuses)
+    status = next(value for value in ('unknown', 'failed', 'running', 'pending', 'succeeded')
+                  if value in statuses)
     print(json.dumps(dict(version=2, batch_id=state['batch_id'], status=status, tasks=rows)))
     return 0
 
@@ -101,31 +107,14 @@ def refusal(rows):
     return 0
 
 
-def host_cap():
-    value = os.environ.get(HOST_CAP, '1')
-    if not re.fullmatch(r'[1-9][0-9]{0,8}', value):
-        raise ValueError(f'{HOST_CAP} must be an integer from 1 to 999999999')
-    return int(value)
-
-
-@contextmanager
-def host_policy(directory, cap):
-    # Keep the persistent coordination names shared with existing v2 processes.
-    policy = f'v2-cap-{cap}'
-    with ExitStack() as held:
-        with project_lock.exclusive(directory, 'resource-admission'):
-            for name in project_lock.names_in(directory):
-                if name.startswith('v2-cap-') and name != policy:
-                    with project_lock.exclusive(directory, name, resource='batch host parallelism policy'):
-                        pass
-            fd = held.enter_context(project_lock.flock_file(
-                directory, policy, fcntl.LOCK_SH, resource='batch host parallelism policy'))
-        yield fd
-
-
-def conflicts(resources, active):
-    return any(resource in other and (info['mode'] == 'rw' or other[resource]['mode'] == 'rw')
-               for other in active for resource, info in resources.items())
+def conflict(resources, other):
+    for requested, info in resources.items():
+        for reserved, held in other.items():
+            if (info['mode'] == 'rw' or held['mode'] == 'rw') and project_lock.overlaps(
+                    Path(requested), info['identity'], Path(reserved), held['identity']):
+                return project_lock.describe_conflict(Path(requested), info['mode'],
+                                                      Path(reserved), held['mode'])
+    return None
 
 
 def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lock_dir, cancelled):
@@ -138,7 +127,12 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
     if failure:
         return failure
     ready, active = [], {}
-    limit = min(cap, state['manifest']['max_parallel'], len(tasks))
+    reported_waits = set()
+    requested = state['manifest']['max_parallel']
+    limit = min(cap, requested, len(tasks))
+    if requested > cap:
+        print(f'WARNING: manifest max_parallel={requested} exceeds {project_lock.HOST_CAP}={cap}. '
+              f'Effective batch limit={limit}. See {project_lock.HOST_CAP_DOC}', file=sys.stderr)
 
     def collect_ready():
         while names := graph.get_ready():
@@ -157,7 +151,7 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                 continue
             completed = True
             del active[rank]
-            lease.__exit__(None, None, None)
+            lease.close()
             try:
                 # A killed worker may have linked a receipt before syncing the directory.
                 sync_directory(directory)
@@ -179,19 +173,6 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                     failure = code
         return completed
 
-    def slot():
-        # At most one lease per active task. Start at the lowest slot to reuse files.
-        busy = {entry[3] for entry in active.values()}
-        for index in range(cap):
-            if index in busy:
-                continue
-            lease = project_lock.exclusive(lock_dir, f'v2-slot-{index}')
-            try:
-                return index, lease, lease.__enter__()
-            except project_lock.ProjectBusy:
-                continue
-        return None
-
     signal_sent = False
 
     def forward_signal():
@@ -211,16 +192,25 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                 while ready and len(active) < limit and not failure and not cancelled():
                     rank = heapq.heappop(ready)
                     task = tasks[rank]
-                    resources = state['resources'][task['id']]['roots']
-                    if conflicts(resources, (entry[2] for entry in active.values())):
+                    resources = project_lock.execution_resources(state['resources'][task['id']]['roots'])
+                    blockers = [(owner, conflict(resources, entry[2])) for owner, entry in active.items()]
+                    blockers = [(owner, detail) for owner, detail in blockers if detail]
+                    if blockers:
+                        for owner, detail in blockers:
+                            if (rank, owner) not in reported_waits:
+                                print(f'WAITING: batch {directory.name} task {task["id"]} on '
+                                      f'task {tasks[owner]["id"]}: {detail}', file=sys.stderr)
+                                reported_waits.add((rank, owner))
                         blocked.append(rank)
                         continue
                     attempt = attempt_for(directory, state, rank)
-                    acquired = slot()
+                    lease = ExitStack()
+                    busy = {entry[3] for entry in active.values()}
+                    acquired = project_lock.try_host_slot(lock_dir, cap, lease, skip=busy)
                     if acquired is None:
                         heapq.heappush(ready, rank)
                         break
-                    index, lease, slot_fd = acquired
+                    index, slot_fd = acquired
                     started = False
                     try:
                         # A completed child must be observed before another admission.
@@ -245,7 +235,7 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                         failure = project_lock.UNKNOWN_EXIT
                     finally:
                         if not started:
-                            lease.__exit__(None, None, None)
+                            lease.close()
                 for rank in blocked:
                     heapq.heappush(ready, rank)
             if not active and (failure or cancelled() or not graph.is_active()):
@@ -261,7 +251,7 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
             forward_signal()
             for rank, (child, lease, _, _) in list(active.items()):
                 if child.poll() is not None:
-                    lease.__exit__(None, None, None)
+                    lease.close()
                     del active[rank]
             if active:
                 time.sleep(INTERVAL)
@@ -283,10 +273,14 @@ def worker(directory, state, rank, cap, index, batch_fd, policy_fd, slot_fd, fds
     attempt = attempt_for(directory, state, rank)
     if attempt.status()[0] != 'unknown' or os.path.lexists(attempt.receipt):
         raise ValueError('Worker requires an unfinished claimed attempt')
+    try:
+        attempt.publish_worker()
+    except (OSError, ValueError) as error:
+        print(f'Batch worker identity unavailable: {error}', file=sys.stderr)
     prompt = task['prompt'].encode('utf-8')
     inputs = run_codex.task_from_prompt(attempt.project, None, prompt, prompt)
     result = run_codex.run_task(
-        inputs, None, False, cancelled, cooperative_batch=True,
+        inputs, None, False, cancelled, batch_host_fds=(policy_fd, slot_fd),
         repositories=project_lock.repository_selection(task['repositories_ro'], task['repositories_rw']),
         snapshot=state['resources'][task['id']],
         resource_fds=dict(zip(sorted(union), fds)),

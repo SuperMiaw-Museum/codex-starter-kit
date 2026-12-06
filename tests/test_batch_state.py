@@ -76,6 +76,35 @@ class BatchStateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Invalid resource snapshot'):
             self.module.validate_state(self.root, dict(state, resources={project: snapshot['roots']}))
 
+    def test_missing_paths_use_anchor_identity_and_directory_components(self):
+        locks = self.module.project_lock
+        anchor = [[7, 42], [7, 2]]
+        missing = [locks.MISSING_DIRECTORY, *anchor]
+        child = [locks.MISSING_DIRECTORY, *missing]
+        distinct = Path('/mount-two/treehouse')
+        parent = Path('/mount-one/tree')
+        descendant = Path('/mount-two/tree/child')
+        self.assertTrue(locks.overlaps(parent, missing, descendant, child))
+        self.assertTrue(locks.overlaps(descendant, child, parent, missing))
+        self.assertFalse(locks.overlaps(parent, missing, distinct, missing))
+        self.assertTrue(locks.overlaps(parent, missing, Path('/mount-two/TREE'), missing))
+
+    def test_scoped_manifest_refuses_incompatible_saved_resources(self):
+        locks = self.module.project_lock
+        project = self.root / 'primary'
+        project.mkdir()
+        task = dict(id='a', project=str(project), prompt='work', write_scopes=['/tree'])
+        manifest = self.module.normalize_manifest(dict(version=4, tasks=[task]), self.root)
+        snapshot = locks.task_snapshot(project, write_scopes=['/tree'])
+        state = dict(batch_id=self.root.name, manifest=manifest, resources={'a': snapshot})
+        self.assertEqual(self.module.validate_state(self.root, state), state)
+        for scopes in ({}, {'/other': snapshot['roots'][str(project)]['scopes']['/tree']},
+                       {'/tree': [[1, 2]]}):
+            incompatible = json.loads(json.dumps(state))
+            incompatible['resources']['a']['roots'][str(project)]['scopes'] = scopes
+            with self.subTest(scopes=scopes), self.assertRaises(ValueError):
+                self.module.validate_state(self.root, incompatible)
+
     def test_state_publication_is_atomic_and_immutable(self):
         state = self.root / 'state.json'
         with patch.object(self.module.os, 'link', side_effect=OSError('simulated failure')):
