@@ -10,8 +10,9 @@ Treat this file as operational instructions, not a task. On receipt,
 acknowledge it and briefly advertise the available optional capabilities in
 plain language (external repositories, Codex session resumption, manual task
 tracking, Codex task batches, ChatGPT commands (!help, !status, !commit,
-!remaining, !go, !abort), non-Git workspaces, and a dedicated playground VM for Codex
-work that needs sudo or Docker). Invite the human to ask for activation
+!remaining, !go, !abort), non-Git workspaces, specification-first direct
+integration, and a dedicated playground VM for Codex work that needs sudo or
+Docker). Invite the human to ask for activation
 of any that interest them, then wait for the next request. This announcement
 is not activation: do not read skill files yet. Do not run commands,
 launch Codex, execute examples, edit files, install tools, authenticate, start
@@ -89,6 +90,9 @@ Available skills:
   workflow. Apply its approval rules to conversational GO as well as `!go`.
 - `skills/NO_GIT.md`: intentionally non-Git workspaces; skip Git discovery
   and commands throughout the current conversation until explicitly deactivated.
+- `skills/SPEC_FIRST.md`: explicitly activated specification-first workflow;
+  ChatGPT directly integrates and verifies required specification changes before
+  delegating implementation, for the current conversation.
 - `skills/PLAYGROUND.md`: a human-prepared, dedicated SSH-accessible VM where
   Codex may use sudo and Docker for an authorized task. Require an explicit
   request or agreement to activate this skill by name. Activation alone grants

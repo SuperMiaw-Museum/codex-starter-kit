@@ -22,6 +22,11 @@ guides ChatGPT in the conversation and points to optional instructions in
 `bootstrap/skills/`. These paths are starter-kit conventions for ChatGPT,
 independent of native Codex skill discovery and API message roles. Executable
 orchestration commands live in `bootstrap/orchestration/`.
+
+The optional [SPEC_FIRST skill](../bootstrap/skills/SPEC_FIRST.md) requires
+ChatGPT to directly integrate and verify required specification changes before
+implementation handoff. It is explicitly activated for the conversation and
+adds no runtime enforcement or new execution permissions.
 Shell entrypoints delegate to Python and shared shell code in
 `bootstrap/internal/`. The service unit invokes `bootstrap/internal/desktop-commander.sh`
 and the SSH hook invokes `bootstrap/remote-control.sh`.

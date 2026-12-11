@@ -116,6 +116,15 @@ batches using the same cap still share their reservations while held.
 Older launchers lack the new descriptor inheritance for orphaned Codex
 processes. Drain those processes too before relying on the shared cap.
 
+## Specification-first workflow
+
+Ask ChatGPT to activate [SPEC_FIRST](../bootstrap/skills/SPEC_FIRST.md) for
+the current conversation. ChatGPT directly integrates and verifies required
+specification changes before delegating implementation to Codex. Workers report
+specification conflicts rather than silently rewriting them. Tasks that require
+no specification changes do not need new documents. Activation does not grant
+edit or execution authorization.
+
 ## Dedicated playground VM
 
 Ask ChatGPT to activate the [Playground skill](../bootstrap/skills/PLAYGROUND.md)
