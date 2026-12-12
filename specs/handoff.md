@@ -190,15 +190,44 @@ launch. A cancelled wait exits 143. The supervisor sends a separate notice at
 resumption. Periodic countdowns go to the execution output, including the live
 pane when enabled. An interrupted supervisor does not restore a wait on restart.
 
-Evidence must identify the `codex` rate-limit scope as reached, show the 300-minute
-window at 100% and the weekly window below 100%, and give valid Unix reset times
-for both. It must come from a structured usage-limit terminal error
-with embedded `rate_limits`, or from a matching structured error immediately
-preceded by its quota snapshot in the same session rollout during the attempt.
-Message-only errors, rollouts that omit structured errors, unknown scopes,
-spend-control refusals, missing or mixed session IDs, partial capture, and
-global or cached quota snapshots cannot authorize a retry. Availability
-depends on the fields emitted by the installed Codex version.
+Evidence must identify the `codex` rate-limit scope, show the 300-minute
+window at 100% and the 10080-minute window below 100%, and give valid Unix
+reset times for both, strictly after observation and within their respective
+window durations. An explicit reached marker remains supported. A null or
+absent reached marker is acceptable only with a correlated structured
+usage-limit terminal error and all the same window checks. Other explicit
+markers, spend-control or individual-limit refusals must fail closed.
+
+A complete, consistent JSON capture must identify exactly one session and
+one terminal failure, with a positive Codex exit status. Evidence may come
+from a structured usage-limit terminal error with embedded rate_limits, or
+from a matching structured error in that session's rollout during the current
+attempt. Support both the legacy standalone error and task_complete.error
+(Codex CLI 0.169.0). Correlate the exact terminal message and structured
+usage-limit classification; a missing stdout classification may be supplied
+by the matching rollout error, but a conflicting one must be rejected.
+Do not assume rollout event names are stdout event names.
+
+For rollout evidence, select the latest codex quota snapshot preceding the
+terminal error by at most five seconds, within the same attempt and turn
+where turn identity is available. A premium token_count with null windows
+and no contradictory limit information may intervene; it cannot supply
+quota evidence. Never fall back to an older codex snapshot when the latest
+one is invalid. Noncontradictory command cleanup item completions after
+task_complete do not invalidate terminal evidence. Reject ambiguous terminal
+events, subsequent turns or success, conflicting limits or identities,
+out-of-attempt evidence, malformed or partial capture, and incomplete or
+ambiguous rollout correlation. Preserve bounded reads and existing safe
+file handling. Message-only evidence without structured corroboration,
+unknown scopes, and global or cached quota snapshots cannot authorize retry.
+
+Preserve all existing supervisor guards, cancellation semantics, resource
+checks and the single-resume limit. Emit a bounded, non-sensitive diagnostic
+when recovery is refused, without logging raw prompts, credentials or full
+rollout contents. Regression tests must cover both schemas, the observed
+premium interleaving and cleanup, negative cases and the capture-to-resume
+path using isolated fake Codex and controlled time, without real quota use.
+Availability depends on the fields emitted by the installed Codex version.
 
 ## Verify and report
 

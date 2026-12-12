@@ -255,20 +255,40 @@ def capture(path, session_output='', protected_output='', session_record=''):
     thread_seen = False
     consistent = True
     terminal = None
+    turn = None
+    turns = 0
+    succeeded = False
+    reported_error = None
+    conflicting_errors = False
     failures = 0
     complete = True
     with open(path, 'w', encoding='utf-8', buffering=1) as metadata:
         for line in sys.stdin.buffer:
             try:
                 event = json.loads(line, object_pairs_hook=unique_object)
-                if not line.endswith(b'\n') or not isinstance(event, dict):
+                if (not line.endswith(b'\n') or not isinstance(event, dict)
+                        or not isinstance(event.get('type'), str) or not event['type']):
                     raise ValueError('Incomplete event')
             except (ValueError, RecursionError):
                 complete = False
                 continue
             kind = event.get('type')
-            if kind in ('thread.started', 'turn.started', 'turn.completed', 'error'):
+            item = event.get('item')
+            cleanup = (kind == 'item.completed' and isinstance(item, dict)
+                       and item.get('type') == 'command_execution')
+            if terminal is not None and not cleanup:
                 terminal = None
+            if kind == 'turn.started':
+                turns += 1
+                turn = None
+            identity = event.get('turn_id')
+            if identity is not None:
+                if not isinstance(identity, str) or not identity or turn not in (None, identity):
+                    consistent = False
+                turn = identity
+            if kind != 'thread.started' and event.get('thread_id') is not None:
+                if not session or session_id(event['thread_id']) != session:
+                    consistent = False
             if kind == 'thread.started':
                 observed = session_id(event.get('thread_id'))
                 if not observed or thread_seen and observed != session:
@@ -291,13 +311,13 @@ def capture(path, session_output='', protected_output='', session_record=''):
                         except (OSError, ValueError) as error:
                             print(f'Could not preserve session metadata: {error}', file=sys.stderr)
             elif kind == 'turn.completed':
+                succeeded = True
                 usage = event.get('usage')
                 if isinstance(usage, dict):
                     total = token_total(usage.get('input_tokens'), usage.get('output_tokens'))
                     if total is not None:
                         print(json.dumps({'tokens': total}), file=metadata, flush=True)
             elif kind in ('item.started', 'item.completed'):
-                item = event.get('item')
                 if not isinstance(item, dict):
                     continue
                 if kind == 'item.completed' and item.get('type') == 'agent_message':
@@ -315,16 +335,30 @@ def capture(path, session_output='', protected_output='', session_record=''):
                 error = event if kind == 'error' else event.get('error')
                 if isinstance(error, dict) and isinstance(error.get('message'), str):
                     print(render(error['message']), file=sys.stderr, flush=True)
+                if kind == 'error':
+                    if reported_error is not None and reported_error != error:
+                        conflicting_errors = True
+                    reported_error = error
                 if kind == 'turn.failed':
                     failures += 1
-                    terminal = error if isinstance(error, dict) else None
+                    if (reported_error is not None and isinstance(error, dict)
+                            and (reported_error.get('message') != error.get('message')
+                                 or any(reported_error.get(key) is not None
+                                        and reported_error[key] != error.get(key)
+                                        for key in ('codex_error_info', 'codexErrorInfo', 'rate_limits')))):
+                        conflicting_errors = True
+                    if session and isinstance(error, dict):
+                        terminal = {key: error[key] for key in
+                                    ('message', 'codex_error_info', 'codexErrorInfo', 'rate_limits')
+                                    if key in error}
+                        if turn is not None:
+                            terminal['turn_id'] = turn
         if not complete or not consistent:
             print(json.dumps({'session_invalid': True}), file=metadata, flush=True)
-        if complete and consistent and session and failures == 1 and terminal is not None:
-            evidence = {key: terminal[key] for key in ('message', 'codex_error_info', 'codexErrorInfo', 'rate_limits')
-                        if key in terminal}
-            if len(json.dumps(evidence)) <= 8192:
-                print(json.dumps({'terminal': evidence}), file=metadata, flush=True)
+        if (complete and consistent and session and failures == 1 and terminal
+                and turns <= 1 and not succeeded and not conflicting_errors):
+            if len(json.dumps(terminal)) <= 8192:
+                print(json.dumps({'terminal': terminal}), file=metadata, flush=True)
     if session is not None:
         marker = f'SANDBOX_HANDOFF_SESSION_ID={session}'
         print(marker, flush=True)
@@ -343,7 +377,7 @@ def notice_log_fd(path, flags):
     return fd
 
 
-def session_candidates(home, session):
+def session_candidates(home, session, *, require_complete=False):
     remaining_entries = MODEL_MAX_ENTRIES
     suffix = f'-{session}.jsonl'
 
@@ -360,7 +394,11 @@ def session_candidates(home, session):
                         yield from candidates(entry.path, depth - 1)
                     elif not depth and entry.name.startswith('rollout-') and entry.name.endswith(suffix):
                         yield entry.path
+                if require_complete and not remaining_entries:
+                    raise ValueError('Session search limit reached')
         except OSError:
+            if require_complete:
+                raise
             return
 
     yield from candidates(home / 'sessions', 3)

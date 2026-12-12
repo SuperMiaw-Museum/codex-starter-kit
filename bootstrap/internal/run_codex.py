@@ -389,11 +389,35 @@ def execute_with_quota_recovery(command, project, env, task_file, metadata, canc
     original = execute(command, project, env, task_file, metadata, cancelled,
                        session_file, report_capture_error, lock_fds, protected=protected,
                        session_record=session_record)
-    if (protected or not token or not metadata or cancelled() or original.kind != 'codex'
-            or original.capture_failed or not original.process_exit or original.process_exit < 0):
+
+    def diagnose(reason):
+        try:
+            print(f'Codex quota recovery refused: {reason}', file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
+    if original.kind != 'codex' or cancelled() or original.process_exit == 0:
         return original
-    evidence = quota_recovery.recovery(metadata, resume, project, env, started, time.time())
-    if not evidence or not descendants_quiescent() or cancelled():
+    if protected:
+        diagnose('protected execution')
+        return original
+    if not token or not metadata:
+        diagnose('missing task registration or JSON capture')
+        return original
+    if original.capture_failed:
+        diagnose('Codex JSON capture did not complete')
+        return original
+    if original.process_exit is None or original.process_exit < 0:
+        diagnose('Codex did not return a positive exit status')
+        return original
+    evidence = quota_recovery.recovery(metadata, resume, project, env, started, time.time(),
+                                       diagnose=diagnose)
+    if not evidence:
+        return original
+    if not descendants_quiescent():
+        diagnose('Codex descendants did not quiesce')
+        return original
+    if cancelled():
         return original
     session, reset = evidence
     continuation = task_file.with_name('continuation')
@@ -421,12 +445,13 @@ def execute_with_quota_recovery(command, project, env, task_file, metadata, canc
 
     try:
         state = quota_recovery.wait(token, reset, cancelled, notify, log, prepare)
-    except (OSError, ValueError) as error:
-        capture_error(f'quota recovery unavailable: {error}')
+    except (OSError, ValueError):
+        diagnose('could not register the wait or prepare the continuation')
         return original
     if cancelled() or state == 'cancelled':
         return cancelled_result(cancelled() or signal.SIGTERM, original.process_exit)
     if state != 'waiting':
+        diagnose('quota wait was not claimed for launch')
         return original
     notify(f'Resuming Codex session {session} after 5-hour quota reset | task: {token}', 'RESUME', 0)
     result = execute(retry_command, project, env, continuation, retry_metadata, cancelled,
