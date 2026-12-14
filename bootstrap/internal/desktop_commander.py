@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -41,13 +40,12 @@ def show_failures(stream):
         print(f'Desktop Commander last {component} failure: {entry}', file=stream)
 
 
-def installed_command(prefix, expected_version=None):
+def installed_command(prefix):
     package = prefix / 'node_modules' / PACKAGE
     metadata = json.loads((package / 'package.json').read_text())
     version = metadata.get('version') if isinstance(metadata, dict) else None
     if (not isinstance(version, str) or not STABLE.fullmatch(version)
-            or metadata.get('name') != PACKAGE
-            or (expected_version is not None and version != expected_version)):
+            or metadata.get('name') != PACKAGE):
         raise ValueError('Installed Desktop Commander package does not match a stable release')
     bins = metadata.get('bin')
     basename = PACKAGE.rsplit('/', 1)[-1]
@@ -78,21 +76,9 @@ def local_prefix():
     return state_directory() / 'local'
 
 
-def legacy_installation():
-    state = state_directory()
-    version = (state / 'current').read_text().strip()
-    if not STABLE.fullmatch(version):
-        raise ValueError('Invalid legacy Desktop Commander release pointer')
-    return state / 'releases' / version, version
-
-
 def launch_command(prefix):
-    if (prefix / 'node_modules').exists():
-        return installed_command(prefix)
-    # Older units and one-shot launches may still use the legacy installation
-    # until startup maintenance has run.
     try:
-        return installed_command(*legacy_installation())
+        return installed_command(prefix)
     except FileNotFoundError as error:
         raise ValueError('No Desktop Commander installation. Start the managed service or run '
                          'bootstrap/orchestration/update-desktop-commander.sh before launching.') from error
@@ -120,18 +106,6 @@ def bounded(command, timeout, *, env=None, cwd=None):
         signal.signal(signal.SIGTERM, previous)
 
 
-def migrate(prefix):
-    if (prefix / 'node_modules').exists():
-        return
-    try:
-        release, version = legacy_installation()
-        installed_command(release, version)
-    except FileNotFoundError:
-        return
-    # Copy the dependency tree without modifying the paths of running bridges.
-    shutil.copytree(release / 'node_modules', prefix / 'node_modules', symlinks=True)
-
-
 def maintenance_failure(error):
     print(f'Desktop Commander update failed: {error}', file=sys.stderr)
     try:
@@ -149,10 +123,6 @@ def update():
            '--global=false', '--prefix', str(prefix), '--no-save', '--package-lock=false',
            f'{PACKAGE}@latest']
     with locked_directory(prefix, nonblocking=True):
-        try:
-            migrate(prefix)
-        except (OSError, ValueError, TypeError, RuntimeError) as error:
-            print(f'Desktop Commander migration warning: {error}', file=sys.stderr)
         try:
             bounded(npm, NPM_TIMEOUT, env=env, cwd=prefix)
             installed_command(prefix)

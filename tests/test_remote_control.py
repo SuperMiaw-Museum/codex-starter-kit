@@ -79,7 +79,7 @@ class BootstrapTests(unittest.TestCase):
 
     def package_fixture(self, body='exit 0', version='1.2.3', prefix=None):
         state = self.home / '.local/state/codex-starter-kit/desktop-commander'
-        prefix = prefix or state / 'releases' / version
+        prefix = prefix or state / 'local'
         modules = prefix / 'node_modules'
         package = modules / '@wonderwhy-er/desktop-commander'
         package.mkdir(parents=True, exist_ok=True)
@@ -93,8 +93,6 @@ class BootstrapTests(unittest.TestCase):
         bins.mkdir(exist_ok=True)
         (bins / 'desktop-commander').unlink(missing_ok=True)
         (bins / 'desktop-commander').symlink_to('../@wonderwhy-er/desktop-commander/cli')
-        if prefix == state / 'releases' / version:
-            (state / 'current').write_text(version + '\n')
         return state
 
     def run_script(self, name, *args):
@@ -198,21 +196,21 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('No valid local Desktop Commander installation', failed.stderr)
         self.assertEqual(self.calls.read_text().splitlines().count(str(state / 'local')), 4)
 
-    def test_migration_seeds_offline_fallback_and_preserves_legacy_installation(self):
-        state = self.package_fixture('exit 23')
+    def test_legacy_installation_is_not_used(self):
+        state = self.home / '.local/state/codex-starter-kit/desktop-commander'
+        legacy = state / 'releases/1.2.3'
+        self.package_fixture('exit 23', prefix=legacy)
+        (state / 'current').write_text('1.2.3\n')
         self.mock_update()
         wrapper = 'internal/desktop-commander.sh'
-        self.assertEqual(self.run_script(wrapper, '--service').returncode, 23)
+        self.assertNotEqual(self.run_script(wrapper, '--service').returncode, 23)
         self.env['INSTALL_FAIL'] = 'yes'
-        result = self.run_script(wrapper, '--update')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.run_script(wrapper, '--service').returncode, 23)
+        self.assertEqual(self.run_script(wrapper, '--update').returncode, 1)
+        self.assertFalse((state / 'local/node_modules').exists())
         self.env['INSTALL_FAIL'] = 'no'
         self.assertEqual(self.run_script(wrapper, '--update').returncode, 0)
         self.assertEqual(self.run_script(wrapper, '--service').returncode, 24)
-        self.assertEqual((state / 'current').read_text(), '1.2.3\n')
-        legacy = state / 'releases/1.2.3/node_modules/.bin/desktop-commander'
-        self.assertEqual(subprocess.run([str(legacy)]).returncode, 23)
+        self.assertTrue(legacy.exists())
 
     def test_update_does_not_mutate_installation_used_by_running_bridge(self):
         self.mock_update()
