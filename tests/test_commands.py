@@ -41,3 +41,18 @@ class CommandsDocumentationTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r'^\| `!(\w+)', skill, re.MULTILINE)), COMMANDS)
         self.assertEqual(set(re.findall(r'`!(\w+)', guide)), COMMANDS)
         self.assertIn('`!status complete !commit !remaining`', guide)
+
+
+    def test_commit_uses_conversational_checkpoint(self):
+        section = SKILL.read_text().split('## !commit\n', 1)[1].split('## !remaining', 1)[0]
+        for rule in (
+            'current conversation and project',
+            'conversational checkpoint',
+            'must not define the scope',
+            'other conversations or concurrent agents',
+            'Under NO_GIT, use non-Git',
+            'without advancing the checkpoint',
+            'stages, commits, or pushes',
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, section)

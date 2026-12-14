@@ -16,6 +16,15 @@ de Codex relèvent de la configuration du compte d’exécution. Voir la
   délégation. Cette instruction ne désactive pas les contrôles d’admission
   du lanceur. Si la mission interdit aussi ces contrôles, travailler
   directement sur les fichiers sans lancer le runner ou un batch.
+- `!commit` résume les modifications effectivement réalisées ou déléguées
+  dans la conversation et le projet courants depuis la dernière suggestion
+  réussie, ou depuis le début de la conversation en son absence. Git sert
+  uniquement à la vérification facultative, jamais à définir le périmètre.
+  Les changements étrangers sont exclus. Sous NO_GIT, seules les preuves
+  non-Git sont utilisées. Sans nouveau changement, la dernière suggestion
+  est retournée sans avancer le checkpoint. En l’absence de preuves
+  suffisantes, signaler la limite. La commande ne réalise aucune opération
+  de stage, commit ou push.
 - `!go` applique les mêmes conditions que GO. Une proposition explicite,
   unique et toujours en attente est nécessaire. L’approbation est liée à cette
   proposition et ne peut pas être réutilisée.

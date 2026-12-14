@@ -22,10 +22,8 @@ push, launch Codex, or run new checks.
 
 When NO_GIT is active, skip Git discovery and commands throughout these
 workflows, including approved execution and delegated work. For status and
-remaining work, inspect files directly. For `!commit`, use known actual changes
-from conversation context, task reports, supplied diffs, or direct file
-inspection. Ask for missing change information only when evidence is
-insufficient. Authorized orchestration tools remain usable; their automatic internal Git
+remaining work, inspect files directly. For `!commit`, apply the same conversational checkpoint rules described
+below, using only non-Git evidence. Authorized orchestration tools remain usable; their automatic internal Git
 checks are outside the scope of NO_GIT.
 
 ## !help
@@ -58,7 +56,23 @@ request. Never poll automatically.
 
 ## !commit
 
-Suggest one lowercase Conventional Commit subject for the actual changes. Unless NO_GIT is active, inspect the staged diff and use it if changes are staged. If nothing is staged, review the working-tree diff and relevant untracked files. If repository inspection is unavailable or NO_GIT is active, use the available evidence of actual changes as described above; do not require a Git diff.
+Suggest one lowercase Conventional Commit subject for actual changes performed
+or delegated by the orchestrator in the current conversation and project since
+the previous successful commit suggestion (the conversational checkpoint).
+Before the first checkpoint, consider all such changes in the conversation.
+
+Use conversation history, verified task results, and direct file edits as
+primary evidence. Git inspection, when permitted, may supplement verification
+but must not define the scope. Exclude unrelated changes, including changes
+from other conversations or concurrent agents. Under NO_GIT, use non-Git
+evidence only; the command remains available.
+
+If no new changes have occurred, return the previous subject for that project
+without advancing the checkpoint. If there is no previous subject or evidence
+is insufficient, report the limitation rather than inventing changes. Advance
+the checkpoint only after producing a subject for new changes. A suggestion
+does not establish that a Git commit has been created. This command never
+stages, commits, or pushes.
 
 Choose a type and include a scope only if useful. Use the format `type(scope): imperative summary` or `type: imperative summary`. Keep the entire subject lowercase and concise. If several changes belong in the same commit, capture their main purpose. Return only the subject when there is enough evidence to suggest one. Keep the review read-only.
 

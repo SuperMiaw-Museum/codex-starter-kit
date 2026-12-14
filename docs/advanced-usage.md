@@ -231,8 +231,11 @@ them.
 - `!status` or `!status short` gives a concise project report. Use
   `!status complete` for evidence, checks, risks, and decisions. Use Refresh
   when available or repeat the request to get a fresh report.
-- `!commit` suggests a commit subject. Under NO_GIT it uses known changes from
-  conversation context, task reports, supplied diffs, or direct file inspection.
+- `!commit` suggests a commit subject for changes made or delegated in the
+  current conversation and project since the previous suggestion. Git is
+  optional verification, not the scope of the suggestion. Under NO_GIT it
+  uses non-Git evidence only. With no new changes, it repeats the previous
+  subject if available. It never stages, commits, or pushes.
 - `!remaining` lists work and checks needed to finish the agreed scope.
 - `!go` works like conversational GO. Use it after ChatGPT has made one explicit,
   unambiguous execution proposal that is still awaiting approval.
