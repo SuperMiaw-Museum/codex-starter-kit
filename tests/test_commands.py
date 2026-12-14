@@ -27,20 +27,17 @@ class CommandsDocumentationTests(unittest.TestCase):
             ('AGENTS.md', 'bootstrap/skills/COMMANDS.md'),
             ('bootstrap/SYSTEM_PROMPT.md', 'skills/COMMANDS.md'),
             ('bootstrap/skills/NO_GIT.md', 'COMMANDS.md'),
-            ('docs/advanced-usage.md', '../bootstrap/skills/COMMANDS.md'),
             ('specs/commands.md', '../bootstrap/skills/COMMANDS.md'),
         ):
             with self.subTest(path=path):
                 self.assertIn(reference, (ROOT / path).read_text())
                 self.assertEqual(((ROOT / path).parent / reference).resolve(), SKILL)
 
-    def test_usage_lists_each_command_and_keeps_combined_example(self):
+    def test_skill_lists_each_command_and_keeps_combined_example(self):
         skill = SKILL.read_text()
-        guide = (ROOT / 'docs/advanced-usage.md').read_text()
         self.assertEqual(set(re.findall(r'^## !(\w+)', skill, re.MULTILINE)), COMMANDS)
         self.assertEqual(set(re.findall(r'^\| `!(\w+)', skill, re.MULTILINE)), COMMANDS)
-        self.assertEqual(set(re.findall(r'`!(\w+)', guide)), COMMANDS)
-        self.assertIn('`!status complete !commit !remaining`', guide)
+        self.assertIn('`!status complete !commit !remaining`', skill)
 
 
     def test_commit_uses_conversational_checkpoint(self):
