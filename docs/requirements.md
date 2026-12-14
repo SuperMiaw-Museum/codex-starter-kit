@@ -97,8 +97,7 @@ These settings let Codex execute tasks autonomously without approval prompts or 
 
 If you are unsure how to configure or verify the isolation, ask ChatGPT to help you set up the firewall and test the network boundaries **before** enabling these settings.
 
-See [command restrictions](command-restrictions.md) for optional Codex rules
-and the starter kit's separate authorization rules.
+See [Codex rules](codex-rules.md) for optional native command restrictions.
 
 ## Remote Desktop Commander
 
@@ -111,9 +110,9 @@ and the starter kit's separate authorization rules.
 The kit's commands use Bash, `dirname`, and Python 3.8 or newer on Linux.
 The BATCH utility requires Python 3.9 or newer for `graphlib`.
 The Python modules use the standard library. For Codex tasks, provide Git,
-Codex CLI, and readable Linux procfs. The bridge requires Node.js with npm/npx.
-Persistent mode also requires tmux, a reachable systemd user manager, and
-`/usr/bin/bash` and `/usr/bin/tmux`. The optional SSH hook uses
+Codex CLI, and readable Linux procfs. The bridge requires NVM with a working default Node.js version and npm. Verify with `nvm use default`.
+Persistent mode also requires a reachable systemd user manager and
+`/usr/bin/bash`. The optional SSH hook uses
 `/usr/bin/bash` and readable process ancestry in procfs.
 
 Clone the kit into the VM account:
@@ -129,7 +128,7 @@ Check the required tools before starting. The script reports missing dependencie
 ```
 
 The `all` profile includes persistent-service requirements. For a one-shot
-session, check the `tools` profile and verify Node.js and npx separately.
+session, check the `tools` profile and verify the NVM default Node.js version and npm separately.
 One-shot mode can run without systemd or tmux. Live inspection of Codex tasks
 requires tmux. If Python is missing, the preflight reports that in Bash and
 exits before checking the other dependencies.
@@ -137,3 +136,5 @@ exits before checking the other dependencies.
 ## Next step
 
 Choose [one-shot startup](one-shot-startup.md) for a foreground session without installing a hook or service, or [persistent setup](persistent-setup.md) for the SSH reminder and systemd user service.
+
+Allow npm registry access for Desktop Commander installation and updates.

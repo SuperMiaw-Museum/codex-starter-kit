@@ -30,7 +30,7 @@ zero, with the count immediately before the status emoji:
 [12:00:00] 🤖 3 🚀 START Codex [project] task preview | task: 8e5940bf314a
 [12:00:42] 🤖 2 ✅ END Codex [project] duration: 42s | task: 8e5940bf314a | model: gpt-5.4 | tokens: 1,025 | session: 01234567-89ab-4def-8123-0123456789ab
 [12:00:44] 🤖 1 ❌ ERROR Codex [project] duration: 18s | task: f260a31cd2b4
-[12:01:35] 🤖 0 ✅ END Codex [project] duration: 95s | task: 50d6f124a3e7
+[12:01:35] 🤖 0 ✅ END Codex [project] duration: 1m 35s | task: 50d6f124a3e7
 ```
 
 Manual notices use `Manual`. START writes its notice to stderr and only the token
@@ -64,7 +64,7 @@ the SSH terminal. The prompt keeps its line breaks and backslashes and is
 written as plain text. The registry stores only the bounded label.
 
 Codex START, END and ERROR summaries show `task:` followed by the first 12
-hexadecimal characters of the registry token. A START with `--resume` ends
+hexadecimal characters of the registry token, or the full task ID for scoped Task Manager launches. Scoped terminal task outcomes remain available for up to 24 hours. A START with `--resume` ends
 with `resume:` and the requested UUID. Codex END and ERROR summaries show the
 duration, the task identifier, and any available `model:`, `tokens:` and
 `session:` fields, in that order, with ` | ` between fields. The `session:`
@@ -84,7 +84,7 @@ snapshot found, for example `Usage snapshot: 2m ago`. Snapshots at least
 15 minutes old are marked stale. A snapshot is marked expired as soon as
 either quota window has reset. Stale and expired reminders show only the
 snapshot age and status. Fresh reminders show both remaining percentages and
-reset countdowns rounded up to whole minutes. If neither lookup nor cache
+reset countdowns rounded up to whole seconds. Durations, snapshot ages and countdowns use adaptive hours, minutes and seconds, omitting zero units except for `0s` and using total hours for multi-day durations. If neither lookup nor cache
 yields a trustworthy snapshot, the notice shows `Codex usage: unavailable`.
 
 Lookup checks bounded tails of local session logs in `$CODEX_HOME/sessions/`

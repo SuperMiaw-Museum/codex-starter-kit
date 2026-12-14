@@ -22,9 +22,10 @@ Discuss your project with ChatGPT, then let it orchestrate Codex through
    - [One-shot](docs/one-shot-startup.md): temporary foreground session.
    - [Persistent](docs/persistent-setup.md): SSH reminder and systemd user service.
 
-For additional configuration and optional features, see
-[advanced usage](docs/advanced-usage.md).
-
 Once connected, give ChatGPT the [system prompt](bootstrap/SYSTEM_PROMPT.md)
 using the absolute path displayed by the startup command.
-Type `!help` in that conversation to see the available commands.
+You can then discuss your project and ask ChatGPT to coordinate implementation
+with Codex.
+
+For additional configuration and optional workflows, see
+[advanced usage](docs/advanced-usage.md).

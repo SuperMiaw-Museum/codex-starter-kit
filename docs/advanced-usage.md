@@ -2,8 +2,7 @@
 
 These features are optional. Complete the [requirements](requirements.md) and choose a startup mode before configuring them.
 
-See [command restrictions](command-restrictions.md) for authorization,
-NO_GIT, and optional native Codex rules.
+See [Codex rules](codex-rules.md) for optional native command restrictions.
 
 ## Cloned repositories
 
@@ -27,8 +26,7 @@ are `$HOME/schemas` and `$HOME/shared-types`.
 ChatGPT and delegated agents report missing or invalid repositories. The
 runner supplies canonical paths and modes to Codex and takes cooperative
 reservations. RO is enforced through instructions and cooperative locking.
-Git and destructive-operation safeguards still apply. See the
-[repository access instructions](../bootstrap/skills/REPOSITORIES.md).
+Git and destructive-operation safeguards still apply.
 
 For a nested handoff, choose a primary project within the parent mission's
 writable scope and declare dependencies within that mission's access limits.
@@ -55,8 +53,7 @@ to the primary project root. Omitting the option or field, or specifying
 `/` alone, reserves the entire primary project. The manifest field takes a
 nonempty array. Root-level file edits and shared Git metadata require a
 whole-project reservation. Scoped tasks must skip Git commands and discovery.
-The launcher still checks metadata layout during admission. See
-[command restrictions](command-restrictions.md).
+
 
 ```bash
 ./bootstrap/orchestration/run-codex.sh /absolute/project \
@@ -88,7 +85,7 @@ refusal. Crash fences can block overlapping scopes with `UNKNOWN`.
 Use manifest version 4 and declare external dependencies per task in
 `repositories_ro` and `repositories_rw`. Omit both fields or use empty arrays
 for a primary-only task. Batch resume reuses the saved declarations and checks
-for drift. Versions 1 through 3 are rejected. See the [batch manifest example and commands](../bootstrap/skills/BATCH.md).
+for drift. Versions 1 through 3 are rejected. See the [batch execution reference](../specs/batch-execution.md).
 
 ## Host parallelism
 
@@ -116,24 +113,9 @@ batches using the same cap still share their reservations while held.
 Older launchers lack the new descriptor inheritance for orphaned Codex
 processes. Drain those processes too before relying on the shared cap.
 
-## Specification-first workflow
-
-Ask ChatGPT to activate [SPEC_FIRST](../bootstrap/skills/SPEC_FIRST.md) for
-the current conversation. ChatGPT directly integrates and verifies required
-specification changes before delegating implementation to Codex. Workers report
-specification conflicts rather than silently rewriting them. Tasks that require
-no specification changes do not need new documents. Activation does not grant
-edit or execution authorization.
-
-## Dedicated playground VM
-
-Ask ChatGPT to activate the [Playground skill](../bootstrap/skills/PLAYGROUND.md)
-by name for tasks that need sudo or Docker. Prepare a separate, isolated,
-SSH-accessible VM without user data or secrets, and explicitly authorize its use.
-
 ## Notification options
 
-The Codex runner broadcasts START, END and ERROR notifications to SSH terminals on a best-effort basis. By default, START shows a one-line preview of the task (up to 120 characters, with `...` when truncated); END and ERROR include the duration and available model, token count and session ID. Verify task results independently of notifications.
+The Codex runner broadcasts START, END and ERROR notifications to SSH terminals on a best-effort basis. By default, START shows a one-line preview of the task (up to 120 characters, with `...` when truncated); END and ERROR include the duration and available model, token count and session ID. Verify task results independently of notifications. Durations are displayed in hours, minutes and seconds as appropriate.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -167,6 +149,8 @@ systemctl --user restart desktop-commander.service
 Restarting the bridge disconnects its current ChatGPT session. Wait until no Codex mission is active before restarting. New handoffs inherit the environment from the restarted bridge.
 
 With live inspection enabled, the runner prints a `tmux -S ... attach -r -t ...` command. Run it from another terminal on the same host to observe the active mission without interacting with Codex. Detach with `Ctrl+B`, then `D`. The inspection session disappears when the mission finishes; it is not a persistent log. The tmux session identifier is distinct from the Codex session ID used by `--resume`.
+
+The optional `CODEX_STARTER_KIT_DESKTOP_COMMANDER_PROBE` must be an absolute path to a site-provided executable that succeeds only when the intended bridge is ready. Verify transport and authentication before configuring it. Without a probe, service status does not establish connectivity.
 
 ### One-shot session
 
@@ -219,38 +203,3 @@ executing Codex tasks running. If there are no pending retries, `--all` prints
 ## Project resources
 
 Adapt an [AGENTS.md template](../templates/agents/) for project-specific instructions.
-
-## ChatGPT commands
-
-After loading the [system prompt](../bootstrap/SYSTEM_PROMPT.md), type `!help`
-to see the available [commands](../bootstrap/skills/COMMANDS.md). A direct
-request activates the command instructions for that conversation. Type the
-commands and replies directly or use native buttons when the interface offers
-them.
-
-- `!status` or `!status short` gives a concise project report. Use
-  `!status complete` for evidence, checks, risks, and decisions. Use Refresh
-  when available or repeat the request to get a fresh report.
-- `!commit` suggests a commit subject for changes made or delegated in the
-  current conversation and project since the previous suggestion. Git is
-  optional verification, not the scope of the suggestion. Under NO_GIT it
-  uses non-Git evidence only. It checks known delegated executions not yet
-  summarized before deciding whether new changes exist, retaining unresolved
-  executions across checkpoints. With no new changes, it repeats the previous
-  subject if available. It never stages, commits, or pushes.
-- `!remaining` lists work and checks needed to finish the agreed scope.
-- `!go` works like conversational GO. Use it after ChatGPT has made one explicit,
-  unambiguous execution proposal that is still awaiting approval.
-- `!abort` lists visible active executions using supported read-only status
-  commands. If several could belong to the conversation, select one when asked.
-  Confirm the identified target and action with `Y` or decline with `N` when
-  prompted, even if there is only one matching target. With no match, nothing is
-  stopped. The kit can cancel a specific pending quota retry with its full task
-  ID. For running workers and batches the kit has no general targeted stop
-  command. ChatGPT checks the outcome before reporting a stop and never rolls
-  back work.
-
-For example, type `!status complete !commit !remaining` for a detailed report,
-a commit subject, and a list of remaining work in that order. These reports
-are read-only and remain available under NO_GIT. Refresh and cancellation
-verification never start automatic polling.

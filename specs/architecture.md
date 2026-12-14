@@ -37,3 +37,5 @@ See [Security](security.md), [Bootstrap](bootstrap.md), and
 [Notifications](notifications.md) for operational contracts. The
 [BATCH contract](batch-execution.md) covers DAG scheduling and shared resource
 coordination with the direct runner.
+
+The persistent bridge is directly supervised by systemd and updates one local npm installation before startup. Both maintenance and launch select NVM’s default Node.js version. The scoped [Task Manager](emergency-abort.md) coordinates cancellation with task admission and recovery.

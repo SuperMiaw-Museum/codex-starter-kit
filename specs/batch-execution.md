@@ -106,7 +106,7 @@ d’admission commune synchronise les vérifications de recouvrement et les
 prises de verrous. Le runner direct et le batch retentent uniquement la prise
 du mutex interne `resource-admission` toutes les 50 ms, avec une échéance
 monotone de 15 secondes par acquisition. À l’échéance, ils renvoient le code
-`75` et le diagnostic `BUSY: resource admission timeout after 15 seconds`.
+`75` et le diagnostic `BUSY: resource admission timeout after 15s`.
 Le mutex est libéré dès la fin des vérifications et des prises de verrous de
 la section, avant l’exécution. Une fois la section atteinte, les conflits de
 ressources ou de plafond batch sont signalés immédiatement. Les entrées de
@@ -169,8 +169,8 @@ ni découverte Git et laisse les métadonnées Git communes intactes.
 À l’admission, le lanceur vérifie toujours la disposition des métadonnées
 pour repérer les redirections hors de la réservation. Pour une tâche à
 portée restreinte, il passe `--skip-git-repo-check` à Codex sans lancer
-`git rev-parse`. Voir les
-[restrictions de commande](../docs/command-restrictions.md).
+`git rev-parse`. Voir le
+[contrat des commandes](commands.md).
 Les sélections externes restent au niveau de leur racine entière.
 
 Le recouvrement par composants est symétrique entre parent et descendant.

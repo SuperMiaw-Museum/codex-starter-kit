@@ -8,7 +8,7 @@ d’outils ne déclenchent aucune commande.
 Le kit ne fournit aucune liste de blocage des exécutables. Les règles
 conversationnelles déterminent les actions autorisées. Les règles natives
 de Codex relèvent de la configuration du compte d’exécution. Voir la
-[configuration des restrictions](../docs/command-restrictions.md).
+[configuration des règles natives](../docs/codex-rules.md).
 
 - `!help` énumère les commandes. `!status [short|complete]`, `!commit` et
   `!remaining` restent en lecture seule et s’exécutent dans l’ordre demandé.
