@@ -246,3 +246,10 @@ courant et le projet entier comme contexte de lecture. En mode restreint,
 le runner transmet les portées au prompt, y compris lors d’une reprise
 après quota, et saute la détection Git du runner. Les réservations héritées
 par le descripteur historique exigent une portée couvrant le projet entier.
+
+## Emergency cancellation
+
+Set `CODEX_STARTER_KIT_CONVERSATION` at launch to make the handoff available
+to the scoped [Task Manager](emergency-abort.md). Its cancellation request
+covers active execution and automatic quota waiting, and uses the same
+admission lock as the initial Codex launch and the quota retry.

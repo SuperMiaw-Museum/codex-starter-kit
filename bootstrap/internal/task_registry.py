@@ -41,6 +41,8 @@ def identity(pid):
 
 
 def stale(task):
+    if 'finished' in task:
+        return time.time() - task['finished'] >= TTL
     if task['mode'] == 'Codex':
         return identity(task['pid']) != task['identity']
     return time.time() - task['started'] >= TTL
@@ -138,6 +140,11 @@ def save(directory, state):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, 'tasks.json', src_dir_fd=directory, dst_dir_fd=directory)
+        sync_fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+        try:
+            os.fsync(sync_fd)
+        finally:
+            os.close(sync_fd)
     finally:
         try:
             os.unlink(name, dir_fd=directory)
@@ -197,7 +204,7 @@ class UnknownTask(ValueError):
 
 
 def start(project, label, *, pid=None, resume=None, show_full_prompt=False,
-          inspect_command='', notify=None):
+          inspect_command='', notify=None, scope=None, batch_id=None):
     """Return a token, calling notify after commit and before releasing the lock."""
     task = dict(started=time.time(), project=clean(project, 80),
                 label=task_label(label), mode='Manual')
@@ -208,6 +215,8 @@ def start(project, label, *, pid=None, resume=None, show_full_prompt=False,
         if stamp is None:
             raise ValueError('Cannot identify Codex runner')
         task.update(mode='Codex', pid=pid, identity=stamp)
+    if scope is not None:
+        task.update(scope=scope, batch_id=batch_id)
     if resume is not None:
         from codex_notice import session_id
         resume = session_id(resume)
@@ -232,7 +241,8 @@ def start(project, label, *, pid=None, resume=None, show_full_prompt=False,
                 prefix = ' — ' if task['mode'] == 'Manual' else ' '
                 suffix = prefix + task['label']
             if task['mode'] == 'Codex':
-                suffix += f' | task: {token[:12]}'
+                display_id = token if task.get('scope') else token[:12]
+                suffix += f' | task: {display_id}'
                 if resume:
                     suffix += f' | resume: {resume}'
             notify(summary(state, '🚀 START', task) + suffix, 'START', 0,
@@ -240,7 +250,8 @@ def start(project, label, *, pid=None, resume=None, show_full_prompt=False,
     return token
 
 
-def end(token, code, *, metadata=None, quota_enabled=False, notify=None, codex_cwd=None):
+def end(token, code, *, metadata=None, quota_enabled=False, notify=None, codex_cwd=None,
+        cancelled=False, uncertain=False):
     """Finish a task or raise UnknownTask; publish only after a successful save."""
     if not re.fullmatch('[0-9a-f]{32}', token) or type(code) is not int or code < 0:
         raise ValueError('Invalid token or exit code')
@@ -262,18 +273,27 @@ def end(token, code, *, metadata=None, quota_enabled=False, notify=None, codex_c
                 pass
 
     with locked_registry(write=True) as (directory, state):
-        if token not in state:
+        if token not in state or 'finished' in state[token]:
             raise UnknownTask('Unknown or expired token')
         # Preserve the END target long enough to finish it, even if stale.
         task = state.pop(token)
         state = {key: value for key, value in state.items() if not stale(value)}
+        if task.get('scope'):
+            if task['pid'] != os.getpid() or stale(task):
+                raise ValueError('Only the registered supervisor can finish a managed task')
+            if task.get('abort') and not uncertain:
+                code = 130
+                cancelled = True
+            task.update(finished=time.time(), exit_code=code, cancelled=cancelled, uncertain=uncertain)
+            state[token] = task
         elapsed = max(0, int(time.time() - task['started']))
         save(directory, state)
         if notify is not None:
             duration = format_duration(elapsed)
             marker = '✅ END' if code == 0 else '❌ ERROR'
             if task['mode'] == 'Codex':
-                suffix = ' ' + ' | '.join([f'duration: {duration}', f'task: {token[:12]}', *fields])
+                display_id = token if task.get('scope') else token[:12]
+                suffix = ' ' + ' | '.join([f'duration: {duration}', f'task: {display_id}', *fields])
             else:
                 suffix = f' ({duration})'
             reminder = ()
@@ -287,6 +307,7 @@ def end(token, code, *, metadata=None, quota_enabled=False, notify=None, codex_c
                         # Optional session data must never prevent END delivery.
                         pass
             notify(summary(state, marker, task) + suffix, 'END', code, reminder=reminder)
+        return code
 
 
 def status():
@@ -294,20 +315,21 @@ def status():
     if not ROOT.exists() and not ROOT.is_symlink():
         return None
     with locked_registry(write=False) as (_, state):
-        active = [task for task in state.values() if not stale(task)]
-        return active, len(state) - len(active)
+        active = [task for task in state.values() if not stale(task) and 'finished' not in task]
+        return active, sum(stale(task) for task in state.values())
 
 
 def summary(state, marker, task):
     mode = 'ChatGPT' if task['mode'] == 'Manual' else task['mode']
-    return (f"[{time.strftime('%H:%M:%S')}] 🤖 {len(state)} {marker} "
+    return (f"[{time.strftime('%H:%M:%S')}] 🤖 {sum('finished' not in entry for entry in state.values())} {marker} "
             f"{mode} [{task['project']}]")
 
 
 def begin_quota_wait(token):
     with locked_registry(write=True) as (directory, state):
         task = state.get(token)
-        if not task or task['mode'] != 'Codex' or stale(task) or 'quota_wait' in task:
+        if (not task or task['mode'] != 'Codex' or stale(task) or 'quota_wait' in task
+                or task.get('abort') or 'finished' in task):
             raise UnknownTask('Task cannot enter quota wait')
         task['quota_wait'] = 'waiting'
         save(directory, state)
@@ -320,6 +342,10 @@ def quota_wait(token, *, claim=False, cancel=False):
         task = state.get(token)
         if not task or task['mode'] != 'Codex' or stale(task):
             return None
+        if 'finished' in task:
+            return None
+        if task.get('abort'):
+            return 'cancelled'
         phase = task.get('quota_wait')
         if cancel and mark_quota_wait_cancelled(task):
             save(directory, state)

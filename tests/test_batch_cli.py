@@ -167,6 +167,137 @@ if prompt.startswith('wait'):
 """.rstrip()))
         return gate
 
+    def task_manager(self, *args, scope='a' * 32, project=None):
+        return subprocess.run(
+            [self.orchestration / 'task-manager.sh', project or self.project, *args],
+            env=dict(self.env, CODEX_STARTER_KIT_CONVERSATION=scope),
+            capture_output=True, text=True, timeout=5)
+
+    def enable_emergency_abort(self):
+        self.env.update(CODEX_STARTER_KIT_CONVERSATION='a' * 32,
+                        CODEX_STARTER_KIT_ABORT_INT_SECONDS='0.25',
+                        CODEX_STARTER_KIT_ABORT_TERM_SECONDS='0.25',
+                        CODEX_STARTER_KIT_LIVE_INSPECT='0')
+
+    def test_emergency_abort_stops_escaped_descendant_and_cancels_batch(self):
+        self.enable_emergency_abort()
+        codex = self.root / 'codex'
+        codex.write_text(FAKE_CODEX.replace("if prompt.startswith('wait'):", """
+if prompt == 'escape':
+    import signal
+    def mark(number, frame):
+        with open('signals', 'a') as output:
+            output.write(str(number) + chr(10))
+    signal.signal(signal.SIGINT, mark)
+    signal.signal(signal.SIGTERM, mark)
+    if os.fork() == 0:
+        os.setsid()
+        Path('escaped').touch()
+        while True:
+            time.sleep(0.02)
+    while True:
+        time.sleep(0.02)
+if prompt.startswith('wait'):
+""".rstrip()))
+        child = self.start(('first', 'alias', 'escape'), ('next', 'alias', 'dependent', ['first']))
+        batch_id = self.batch_id(child.stdout.readline())
+        self.wait_for(self.project / 'escaped')
+        self.assertEqual(self.task_manager('abort', 'batch', batch_id, scope='b' * 32).returncode, 2)
+        self.assertEqual(self.task_manager('abort', 'batch', batch_id, project=self.other).returncode, 2)
+        requested = self.task_manager('abort', 'batch', batch_id)
+        self.assertEqual(requested.returncode, 0, requested.stderr)
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 130, (stdout, stderr))
+        self.assertEqual(stdout.count('❌ ERROR Codex'), 1)
+        self.assertEqual(sorted((self.project / 'signals').read_text().splitlines()),
+                         ['15', '15', '2', '2'])
+        status = json.loads(self.task_manager('abort', 'batch', batch_id).stdout)
+        self.assertEqual(status['status'], 'cancelled')
+        self.assertEqual([row['status'] for row in status['tasks']], ['cancelled', 'cancelled'])
+        self.assertEqual(self.batch('resume', batch_id).returncode, 130)
+        self.assertEqual((self.project / 'order').read_text(), 'escape\n')
+
+    def test_emergency_abort_closes_scheduler_admission_race(self):
+        self.enable_emergency_abort()
+        scheduler = self.internal / 'batch_scheduler.py'
+        boundary = '                        with emergency_abort.launch_gate(stopped) as admitted:'
+        scheduler.write_text(scheduler.read_text().replace(boundary, """
+                        (directory / 'before-admission').touch()
+                        while not stopped():
+                            time.sleep(0.02)
+""".rstrip() + '\n' + boundary))
+        child = self.start(('first', 'alias', 'never-admitted'))
+        batch_id = self.batch_id(child.stdout.readline())
+        self.wait_for(self.store / batch_id / 'before-admission')
+        result = self.task_manager('abort', 'batch', batch_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 130, (stdout, stderr))
+        self.assertFalse((self.project / 'order').exists())
+
+    def test_emergency_abort_after_quota_claim_prevents_launch(self):
+        self.enable_emergency_abort()
+        gate = self.quota_fixture(0)
+        runner = self.internal / 'run_codex.py'
+        boundary = '    result = execute(retry_command,'
+        runner.write_text(runner.read_text().replace(boundary, """
+    Path('retry-claimed').touch()
+    while not cancelled():
+        time.sleep(0.02)
+""".rstrip() + '\n' + boundary))
+        command = [self.orchestration / 'run-codex.sh', self.project, '--task', 'quota']
+        child = subprocess.Popen(command, cwd=self.project, env=self.env, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.clean_child, child)
+        gate.touch()
+        self.wait_for(self.project / 'retry-claimed')
+        tasks = json.loads(self.task_manager('list').stdout)
+        self.assertEqual(len(tasks), 1)
+        token = tasks[0]['id']
+        requested = self.task_manager('abort', 'task', token)
+        self.assertEqual(requested.returncode, 0, requested.stderr)
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 130, (stdout, stderr))
+        self.assertEqual(stdout.count('❌ ERROR Codex'), 1)
+        self.assertEqual((self.project / 'order').read_text(), 'quota\n')
+        finished = json.loads(self.task_manager('abort', 'task', token).stdout)
+        self.assertEqual(finished['status'], 'cancelled')
+
+    def test_emergency_abort_keeps_already_finished_task_result(self):
+        self.enable_emergency_abort()
+        result = subprocess.run([self.orchestration / 'run-codex.sh', self.project,
+                                 '--task', 'complete'],
+                                env=self.env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        token = re.search(r'task: ([0-9a-f]{32})', result.stderr)[1]
+        for _ in range(2):
+            finished = self.task_manager('abort', 'task', token)
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            self.assertEqual(json.loads(finished.stdout),
+                             dict(id=token, status='finished', exit_code=0))
+        self.assertEqual(result.stdout.count('END Codex'), 1)
+        self.assertEqual((self.project / 'order').read_text(), 'complete\n')
+
+    @unittest.skipUnless(shutil.which('tmux'), 'tmux unavailable')
+    def test_emergency_abort_stops_live_pane_execution(self):
+        self.enable_emergency_abort()
+        command = [self.orchestration / 'run-codex.sh', self.project, '--task', 'wait-pane']
+        child = subprocess.Popen(
+            command, env=dict(self.env, CODEX_STARTER_KIT_LIVE_INSPECT='1'),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.clean_child, child)
+        self.wait_for(self.project / 'wait-pane.supervisor')
+        token = json.loads(self.task_manager('list').stdout)[0]['id']
+        requested = self.task_manager('abort', 'task', token)
+        self.assertEqual(requested.returncode, 0, requested.stderr)
+        stdout, stderr = child.communicate(timeout=8)
+        self.assertEqual(child.returncode, 130, (stdout, stderr))
+        self.assertEqual(stdout.count('❌ ERROR Codex'), 1)
+        self.assertFalse((self.project / 'wait-pane.done').exists())
+        self.assertEqual(json.loads(self.task_manager('status', 'task', token).stdout)['status'],
+                         'cancelled')
+        self.assertEqual(self.manual('project').returncode, 0)
+
     def test_quota_wait_keeps_batch_slot_and_locks_until_same_session_resumes(self):
         gate = self.quota_fixture(0)
         self.env['CODEX_STARTER_KIT_HOST_MAX_PARALLEL'] = '1'
@@ -1111,11 +1242,11 @@ def resource_admission(directory):
     def test_parent_crash_between_intention_and_supervisor(self):
         module = self.internal / 'batch_scheduler.py'
         original = module.read_text()
-        boundary = '                        attempt.claim()\n'
+        boundary = '                            attempt.claim()\n'
         self.assertIn(boundary, original)
         module.write_text(original.replace(
-            boundary, boundary + """                        (directory / 'before-spawn').touch()
-                        time.sleep(120)
+            boundary, boundary + """                            (directory / 'before-spawn').touch()
+                            time.sleep(120)
 """, 1))
         child = self.start(('a', 'project', 'never'))
         batch_id = self.batch_id(child.stdout.readline())

@@ -1,4 +1,4 @@
-"""Install immutable Desktop Commander releases and support service diagnostics."""
+"""Maintain the local Desktop Commander installation and support service diagnostics."""
 import json
 import os
 from pathlib import Path
@@ -7,7 +7,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -15,6 +14,8 @@ from setup_bootstrap import atomic_write, locked_directory
 
 
 PACKAGE = '@wonderwhy-er/desktop-commander'
+NPM_TIMEOUT = 300
+READINESS_TIMEOUT = 45
 STABLE = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(?:\+[A-Za-z0-9.-]+)?')
 
 
@@ -40,11 +41,14 @@ def show_failures(stream):
         print(f'Desktop Commander last {component} failure: {entry}', file=stream)
 
 
-def installed_command(release, version):
-    package = release / 'node_modules' / PACKAGE
+def installed_command(prefix, expected_version=None):
+    package = prefix / 'node_modules' / PACKAGE
     metadata = json.loads((package / 'package.json').read_text())
-    if metadata.get('name') != PACKAGE or metadata.get('version') != version:
-        raise ValueError('Installed Desktop Commander package does not match the requested release')
+    version = metadata.get('version') if isinstance(metadata, dict) else None
+    if (not isinstance(version, str) or not STABLE.fullmatch(version)
+            or metadata.get('name') != PACKAGE
+            or (expected_version is not None and version != expected_version)):
+        raise ValueError('Installed Desktop Commander package does not match a stable release')
     bins = metadata.get('bin')
     basename = PACKAGE.rsplit('/', 1)[-1]
     if isinstance(bins, str):
@@ -56,74 +60,112 @@ def installed_command(release, version):
             raise ValueError('Could not select the Desktop Commander executable')
     else:
         raise ValueError('Desktop Commander package has no executable')
-    if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', name):
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', name):
         raise ValueError('Invalid Desktop Commander executable name')
-    executable = release / 'node_modules/.bin' / name
-    if package.resolve() not in executable.resolve().parents or not os.access(executable, os.X_OK):
+    executable = prefix / 'node_modules/.bin' / name
+    target = bins if isinstance(bins, str) else bins[name]
+    if not isinstance(target, str):
+        raise ValueError('Invalid Desktop Commander executable target')
+    target = package / target
+    resolved = executable.resolve()
+    if (package.resolve() not in resolved.parents or resolved != target.resolve()
+            or not executable.is_file() or not os.access(executable, os.X_OK)):
         raise ValueError('Desktop Commander executable is missing or invalid')
     return [str(executable), 'remote']
 
 
-def current_command():
+def local_prefix():
+    return state_directory() / 'local'
+
+
+def legacy_installation():
     state = state_directory()
-    try:
-        version = (state / 'current').read_text().strip()
-    except FileNotFoundError:
-        raise ValueError('Run bootstrap/orchestration/update-desktop-commander.sh before launching')
+    version = (state / 'current').read_text().strip()
     if not STABLE.fullmatch(version):
-        raise ValueError('Invalid installed Desktop Commander release pointer')
-    return installed_command(state / 'releases' / version, version)
+        raise ValueError('Invalid legacy Desktop Commander release pointer')
+    return state / 'releases' / version, version
 
 
-def bounded(command, timeout, *, capture=False, env=None, cwd=None):
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE if capture else None,
-                          start_new_session=True, env=env, cwd=cwd) as process:
-        try:
-            output, _ = process.communicate(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+def launch_command(prefix):
+    if (prefix / 'node_modules').exists():
+        return installed_command(prefix)
+    # Older units and one-shot launches may still use the legacy installation
+    # until startup maintenance has run.
+    try:
+        return installed_command(*legacy_installation())
+    except FileNotFoundError as error:
+        raise ValueError('No Desktop Commander installation. Start the managed service or run '
+                         'bootstrap/orchestration/update-desktop-commander.sh before launching.') from error
+
+
+def bounded(command, timeout, *, env=None, cwd=None):
+    def terminate(number, _frame):
+        raise SystemExit(128 + number)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                              start_new_session=True, env=env, cwd=cwd) as process:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raise
-        if process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, command)
-        return output
+                process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def migrate(prefix):
+    if (prefix / 'node_modules').exists():
+        return
+    try:
+        release, version = legacy_installation()
+        installed_command(release, version)
+    except FileNotFoundError:
+        return
+    # Copy the dependency tree without modifying the paths of running bridges.
+    shutil.copytree(release / 'node_modules', prefix / 'node_modules', symlinks=True)
+
+
+def maintenance_failure(error):
+    print(f'Desktop Commander update failed: {error}', file=sys.stderr)
+    try:
+        record_failure('maintenance', str(error))
+    except OSError as state_error:
+        print(f'Could not persist Desktop Commander maintenance failure: {state_error}',
+              file=sys.stderr)
 
 
 def update():
-    state = state_directory()
-    releases = state / 'releases'
-    releases.mkdir(parents=True, mode=0o700, exist_ok=True)
+    prefix = local_prefix()
+    prefix.mkdir(parents=True, mode=0o700, exist_ok=True)
     env = dict(os.environ, CI='true')
-    npm = ['npm', '--yes', '--no-audit', '--no-fund', '--prefer-online']
-    # Package work is serialized independently of service launch and diagnostics.
-    with locked_directory(releases) as release_directory:
-        version = json.loads(bounded([*npm, 'view', f'{PACKAGE}@latest', 'version', '--json'],
-                                     60, capture=True, env=env, cwd=state))
-        if not isinstance(version, str) or not STABLE.fullmatch(version):
-            raise ValueError('npm latest tag did not resolve to a stable version')
-        release = releases / version
-        if not release.exists():
-            staging = Path(tempfile.mkdtemp(prefix='.staging-', dir=releases))
+    npm = ['npm', '--yes', '--no-audit', '--no-fund', '--prefer-online', 'install',
+           '--global=false', '--prefix', str(prefix), '--no-save', '--package-lock=false',
+           f'{PACKAGE}@latest']
+    with locked_directory(prefix, nonblocking=True):
+        try:
+            migrate(prefix)
+        except (OSError, ValueError, TypeError, RuntimeError) as error:
+            print(f'Desktop Commander migration warning: {error}', file=sys.stderr)
+        try:
+            bounded(npm, NPM_TIMEOUT, env=env, cwd=prefix)
+            installed_command(prefix)
+        except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+            maintenance_failure(error)
             try:
-                bounded([*npm, 'install', '--global=false', '--prefix', str(staging),
-                         '--no-save', '--package-lock=false', f'{PACKAGE}@{version}'],
-                        300, env=env, cwd=staging)
-                installed_command(staging, version)
-                staging.rename(release)
-                os.fsync(release_directory)
-            finally:
-                if staging.exists():
-                    shutil.rmtree(staging)
-        installed_command(release, version)
-        current = state / 'current'
-        with locked_directory(state) as directory:
-            if not current.exists() or current.read_text().strip() != version:
-                atomic_write(current, f'{version}\n'.encode(), directory)
-            (state / 'maintenance-failure').unlink(missing_ok=True)
-        print(f'Desktop Commander {version} is available for the next launch.')
+                installed_command(prefix)
+            except (OSError, ValueError, TypeError, RuntimeError) as fallback_error:
+                raise ValueError(f'No valid local Desktop Commander installation: {fallback_error}') from error
+            print('Using the validated local Desktop Commander installation.', file=sys.stderr)
+            return
+        (state_directory() / 'maintenance-failure').unlink(missing_ok=True)
+        print('Desktop Commander local installation is ready.')
 
 
 def readiness():
@@ -132,14 +174,14 @@ def readiness():
         return
     if not Path(probe).is_absolute():
         raise ValueError('Desktop Commander readiness probe must be an absolute executable path')
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + READINESS_TIMEOUT
     while time.monotonic() < deadline:
         try:
             bounded([probe], min(5, max(0.01, deadline - time.monotonic())))
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             time.sleep(1)
-    raise ValueError('Desktop Commander readiness probe did not succeed within 45 seconds')
+    raise ValueError(f'Desktop Commander readiness probe did not succeed within {READINESS_TIMEOUT} seconds')
 
 
 def main(mode):
@@ -156,13 +198,10 @@ def main(mode):
                 record_failure('service', f'{result} ({code} {status}). See the user service journal.')
         else:
             return 2
+    except BlockingIOError:
+        print('Desktop Commander installation is in use by another bridge or update.', file=sys.stderr)
+        return 1
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         print(f'Desktop Commander: {error}', file=sys.stderr)
-        if mode == '--update':
-            try:
-                record_failure('maintenance', str(error))
-            except OSError as state_error:
-                print(f'Could not persist Desktop Commander maintenance failure: {state_error}',
-                      file=sys.stderr)
         return 1
     return 0

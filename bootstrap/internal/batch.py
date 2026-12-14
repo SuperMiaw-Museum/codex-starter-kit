@@ -14,8 +14,10 @@ from batch_state import (
     validate_state, write_state,
 )
 import batch_scheduler
+import emergency_abort
 import project_lock
 import run_codex
+import task_registry
 
 
 STATE_ROOT = Path.home() / '.codex-starter-kit-batches'
@@ -56,8 +58,21 @@ def create_batch(manifest, resources):
     directory.mkdir(mode=0o700)
     state = dict(batch_id=batch_id, manifest=manifest, resources=resources)
     write_state(directory / 'state.json', state)
+    scope = emergency_abort.conversation()
+    if scope:
+        write_state(directory / 'conversation.json', scope)
     sync_directory(STATE_ROOT)
     return directory, state
+
+
+def batch_conversation(directory):
+    try:
+        scope = read_json(read_text(directory / 'conversation.json', limit=128, private=True))
+    except FileNotFoundError:
+        return None
+    if not isinstance(scope, str) or not re.fullmatch(ID_PATTERN, scope):
+        raise ValueError('Invalid batch conversation')
+    return scope
 
 
 def load_batch(directory):
@@ -83,6 +98,12 @@ def covered_resources(snapshots, union):
 
 
 def execute_batch(directory, manifest, cancelled):
+    scope = emergency_abort.conversation()
+    if scope:
+        run_codex.abort_graces()
+        # A scoped scheduler must have its admission lock before a batch is visible.
+        with task_registry.locked_registry(write=True):
+            pass
     cap = project_lock.host_cap()
     if directory is None:
         resources = batch_scheduler.snapshot_resources(manifest, check_project)
@@ -100,6 +121,11 @@ def execute_batch(directory, manifest, cancelled):
                     print(f'BATCH_ID={directory.name}', flush=True)
                     return batch_scheduler.schedule(
                         directory, state, batch_fd, reservations, union, cap, policy, lock_dir, cancelled)
+    scope = batch_conversation(directory)
+    if scope != emergency_abort.conversation():
+        raise ValueError('Batch belongs to a different conversation')
+    if (directory / 'aborted.json').exists():
+        return 130
     with batch_supervisor(directory) as batch_fd:
         sync_directory(directory)
         state = load_batch(directory)

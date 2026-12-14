@@ -29,12 +29,13 @@ def unit_quote(value):
 def render_unit(home):
     runner = unit_quote(str(BOOTSTRAP / 'internal/desktop-commander.sh')).replace('$', '$$')
     return (
-        '# codex-starter-kit managed unit v1\n'
+        '# codex-starter-kit managed unit v2\n'
         '[Unit]\nDescription=Desktop Commander Remote\n'
         'After=network-online.target\nWants=network-online.target\n'
         'StartLimitIntervalSec=5min\nStartLimitBurst=5\n\n'
-        '[Service]\nType=exec\nStandardInput=null\nTimeoutStartSec=60\n'
+        '[Service]\nType=exec\nStandardInput=null\nTimeoutStartSec=420\n'
         f'Environment="HOME={unit_quote(str(home))}"\n'
+        f'ExecStartPre=/usr/bin/bash "{runner}" --update\n'
         f'ExecStart=/usr/bin/bash "{runner}" --service\n'
         f'ExecStartPost=/usr/bin/bash "{runner}" --readiness\n'
         f'ExecStopPost=/usr/bin/bash "{runner}" --service-result\n'
@@ -59,10 +60,10 @@ def read_regular(path, label):
 
 
 @contextmanager
-def locked_directory(path):
+def locked_directory(path, *, nonblocking=False):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
         yield fd
     finally:
         os.close(fd)
@@ -156,7 +157,7 @@ def install_service(path, desired):
             pending.unlink()
             os.fsync(directory)
             print('Service unit installed/updated; daemon reloaded.')
-    print('Before starting the service, run bootstrap/orchestration/update-desktop-commander.sh.')
+    print('The service updates Desktop Commander before each start.')
     print('No service was started, stopped, restarted, or enabled.')
     print('When ready to disconnect/reconnect manually: systemctl --user restart desktop-commander.service')
     print('Optional boot/login activation: systemctl --user enable desktop-commander.service')

@@ -6,7 +6,8 @@ import signal
 import subprocess
 import sys
 
-from desktop_commander import current_command, main as maintenance
+from desktop_commander import launch_command, local_prefix, main as maintenance
+from setup_bootstrap import locked_directory
 from remote_control import BOOTSTRAP, SERVICE, service_status, show_reminder
 
 
@@ -29,7 +30,7 @@ def command_status(command, *, quiet=False):
 def with_toolchain(bash, command):
     # NVM is a shell script. The fixed shell adapter forwards arguments verbatim.
     return [bash, '-e', '-o', 'pipefail', '-c', 'source "$1"; shift; exec "$@"', 'bridge-environment',
-            str(BOOTSTRAP / 'internal/.common-env.sh'), *command]
+            str(BOOTSTRAP / 'internal/.desktop-commander-env.sh'), *command]
 
 
 def launch(bash, *, foreground):
@@ -70,12 +71,19 @@ def launch_local(*, reminder=False):
     try:
         if reminder:
             show_reminder()
-        command = current_command()
-        with open(os.devnull, 'rb') as stdin:
-            os.dup2(stdin.fileno(), sys.stdin.fileno())
-        os.environ['CI'] = 'true'
-        os.execv(command[0], command)
-    except (OSError, ValueError) as error:
+        prefix = local_prefix()
+        prefix.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with locked_directory(prefix, nonblocking=True) as fd:
+            os.set_inheritable(fd, True)
+            command = launch_command(prefix)
+            with open(os.devnull, 'rb') as stdin:
+                os.dup2(stdin.fileno(), sys.stdin.fileno())
+            os.environ['CI'] = 'true'
+            os.execv(command[0], command)
+    except BlockingIOError:
+        print('Desktop Commander installation is in use by another bridge or update.', file=sys.stderr)
+        return 1
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 127 if isinstance(error, FileNotFoundError) else 126
 

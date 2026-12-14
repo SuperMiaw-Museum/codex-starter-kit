@@ -14,5 +14,8 @@ python=$(type -P python3) || {
 }
 [[ $python == /* ]] || python=$PWD/$python
 script_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
-case $profile in service|tools|all) source "$script_dir/internal/.common-env.sh" ;; esac
+case $profile in
+  service|all) source "$script_dir/internal/.desktop-commander-env.sh" || exit 1 ;;
+  tools) source "$script_dir/internal/.common-env.sh" ;;
+esac
 exec "$python" -B "$script_dir/internal/check_requirements.py" "$profile"

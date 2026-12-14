@@ -36,6 +36,10 @@ class BootstrapTests(unittest.TestCase):
                         XDG_STATE_HOME=str(self.home / '.local/state'),
                         XDG_CONFIG_HOME=str(self.home / '.config'),
                         PATH=str(self.bin) + ':' + os.environ['PATH'], CALLS=str(self.calls))
+        nvm = self.root / 'nvm'
+        nvm.mkdir()
+        self.env['NVM_DIR'] = str(nvm)
+        self.nvm_fixture(nvm)
         registry = self.bundle / 'internal/task_registry.py'
         registry.write_text(registry.read_text().replace(
             "Path('/tmp') / f'codex-starter-kit-tasks-{os.getuid()}'",
@@ -64,6 +68,14 @@ class BootstrapTests(unittest.TestCase):
         path = self.bin / name
         path.write_text('#!/bin/bash\n' + body + '\n')
         path.chmod(0o755)
+
+    def nvm_fixture(self, directory):
+        (directory / 'nvm.sh').write_text(
+            '[[ $1 == --no-use ]] || return 9\n'
+            'nvm() {\n'
+            '  [[ $* == "use --silent default" && $NVM_FAIL != yes ]] || return 9\n'
+            f'  export NVM_BIN={shlex.quote(str(self.bin))} TEST_NVM_LOADED=yes\n'
+            '}\n')
 
     def package_fixture(self, body='exit 0', version='1.2.3', prefix=None):
         state = self.home / '.local/state/codex-starter-kit/desktop-commander'
@@ -138,64 +150,109 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn(b'COPY THIS PROMPT INTO CHATGPT', self.finish(self.automatic()))
         self.assertIn(b'COPY THIS PROMPT INTO CHATGPT', self.finish(self.automatic()))
 
-    def test_maintenance_stages_without_restarting_and_preserves_previous_release(self):
-        state = self.package_fixture('exit 23')
-        self.stub('tmux', 'exit 1')
+    def mock_update(self, body='exit 24', version='1.2.4'):
         fixture = self.root / 'candidate'
-        self.package_fixture('[[ $CI = true && $1 = remote ]] && ! read -r answer || exit 99; exit 24',
-                             version='1.2.4', prefix=fixture)
-        self.env.update(CANDIDATE=str(fixture), VERSION='1.2.4')
+        self.package_fixture(body, version=version, prefix=fixture)
+        self.env['CANDIDATE'] = str(fixture)
         self.stub('npm', """
-            [[ $CI = true && ! -t 0 ]] || exit 98
+            [[ $CI = true && $TEST_NVM_LOADED = yes && ! -t 0 ]] || exit 98
             ! read -r answer || exit 99
-            printf '%s\n' "$*" >> "$CALLS"
-            shift 4
-            case $1 in
-                view) printf '"%s"\n' "$VERSION" ;;
-                install)
-                    [[ $2 = --global=false && $3 = --prefix ]] || exit 97
-                    [[ $INSTALL_FAIL != yes ]] || exit 21
-                    cp -R "$CANDIDATE/node_modules" "$4/"
-                    ;;
-                *) exit 96 ;;
+            [[ ${1} = --yes && ${5} = install && ${7} = --prefix &&
+               ${8} = "$PWD" && ${11} = @wonderwhy-er/desktop-commander@latest ]] || exit 97
+            printf '%s\n' "$8" >> "$CALLS"
+            case $INSTALL_FAIL in
+                yes) exit 21 ;;
+                damage) rm -rf node_modules; exit 21 ;;
             esac
+            cp -R "$CANDIDATE/node_modules" "$8/"
         """)
-        script = 'orchestration/update-desktop-commander.sh'
+        self.stub('tmux', 'exit 1')
+
+    def test_first_start_and_update_failure_with_or_without_valid_local_install(self):
+        wrapper = 'internal/desktop-commander.sh'
+        self.mock_update('[[ $CI = true && $TEST_NVM_LOADED = yes && $1 = remote ]] || exit 99; exit 24')
         self.env['INSTALL_FAIL'] = 'yes'
-        failed = self.run_script(script)
+        failed = self.run_script(wrapper, '--update')
         self.assertEqual(failed.returncode, 1, failed.stderr)
-        self.assertEqual((state / 'current').read_text(), '1.2.3\n')
-        self.assertEqual(self.run_script('internal/desktop-commander.sh', '--service').returncode, 23)
-        self.assertIn('maintenance failure', self.run_script('remote-control.sh', '--show').stderr)
+        self.assertIn('No valid local Desktop Commander installation', failed.stderr)
 
         self.env['INSTALL_FAIL'] = 'no'
-        launcher = self.bundle / 'internal/desktop-commander.sh'
-        self.package_fixture('touch "$HOME/bridge-running"; exec /bin/sleep 20')
-        with subprocess.Popen(['/bin/bash', str(launcher), '--service'], env=self.env) as bridge:
+        result = self.run_script(wrapper, '--update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = Path(self.calls.read_text().splitlines()[-1]).parent
+        self.assertFalse((state / 'maintenance-failure').exists())
+        self.assertFalse((state / 'current').exists())
+        self.assertFalse((state / 'releases').exists())
+        self.assertEqual(self.run_script(wrapper, '--service').returncode, 24)
+
+        self.env['INSTALL_FAIL'] = 'yes'
+        fallback = self.run_script(wrapper, '--update')
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn('Using the validated local', fallback.stderr)
+        self.assertIn('maintenance failure', self.run_script('remote-control.sh', '--show').stderr)
+        self.assertEqual(self.run_script(wrapper, '--service').returncode, 24)
+
+        self.env['INSTALL_FAIL'] = 'damage'
+        failed = self.run_script(wrapper, '--update')
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('No valid local Desktop Commander installation', failed.stderr)
+        self.assertEqual(self.calls.read_text().splitlines().count(str(state / 'local')), 4)
+
+    def test_migration_seeds_offline_fallback_and_preserves_legacy_installation(self):
+        state = self.package_fixture('exit 23')
+        self.mock_update()
+        wrapper = 'internal/desktop-commander.sh'
+        self.assertEqual(self.run_script(wrapper, '--service').returncode, 23)
+        self.env['INSTALL_FAIL'] = 'yes'
+        result = self.run_script(wrapper, '--update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_script(wrapper, '--service').returncode, 23)
+        self.env['INSTALL_FAIL'] = 'no'
+        self.assertEqual(self.run_script(wrapper, '--update').returncode, 0)
+        self.assertEqual(self.run_script(wrapper, '--service').returncode, 24)
+        self.assertEqual((state / 'current').read_text(), '1.2.3\n')
+        legacy = state / 'releases/1.2.3/node_modules/.bin/desktop-commander'
+        self.assertEqual(subprocess.run([str(legacy)]).returncode, 23)
+
+    def test_update_does_not_mutate_installation_used_by_running_bridge(self):
+        self.mock_update()
+        wrapper = 'internal/desktop-commander.sh'
+        self.assertEqual(self.run_script(wrapper, '--update').returncode, 0)
+        prefix = Path(self.calls.read_text().strip())
+        self.calls.unlink()
+        self.package_fixture('touch "$HOME/bridge-running"; exec /bin/sleep 20', prefix=prefix)
+        with subprocess.Popen(['/bin/bash', str(self.bundle / wrapper), '--service'],
+                              env=self.env) as bridge:
             try:
                 deadline = time.monotonic() + 5
                 while not (self.home / 'bridge-running').exists():
                     self.assertIsNone(bridge.poll())
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.02)
-                result = self.run_script(script)
-                self.assertIsNone(bridge.poll())
+                result = self.run_script('orchestration/update-desktop-commander.sh')
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('installation is in use', result.stderr)
+                self.assertFalse(self.calls.exists())
             finally:
                 bridge.terminate()
                 bridge.wait(timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((state / 'current').read_text(), '1.2.4\n')
-        self.assertTrue((state / 'releases/1.2.3').is_dir())
-        self.assertFalse((state / 'maintenance-failure').exists())
-        self.assertEqual(self.run_script('internal/desktop-commander.sh', '--service').returncode, 24)
-        self.assertEqual(self.run_script(script).returncode, 0)
-        self.env['VERSION'] = '1.3.0-beta.1'
-        self.assertEqual(self.run_script(script).returncode, 1)
-        self.assertEqual((state / 'current').read_text(), '1.2.4\n')
-        calls = self.calls.read_text().splitlines()
-        self.assertEqual(sum(' install ' in line for line in calls), 2)
-        self.assertTrue(all(line.startswith('--yes --no-audit --no-fund --prefer-online ')
-                            or line == '--user is-active desktop-commander.service' for line in calls))
+
+    def test_prerelease_is_rejected(self):
+        self.mock_update(version='1.3.0-beta.1')
+        result = self.run_script('internal/desktop-commander.sh', '--update')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('stable release', result.stderr)
+
+    def test_unavailable_nvm_default_blocks_update_and_launch(self):
+        self.mock_update()
+        self.package_fixture('exit 23')
+        self.env['NVM_FAIL'] = 'yes'
+        wrapper = 'internal/desktop-commander.sh'
+        for mode in ('--update', '--service'):
+            result = self.run_script(wrapper, mode)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('could not activate the NVM default', result.stderr)
+        self.assertFalse(self.calls.exists())
 
     def test_missing_install_does_not_invoke_npm(self):
         self.stub('npm', 'touch "$CALLS"; exit 99')
@@ -224,7 +281,7 @@ class BootstrapTests(unittest.TestCase):
     def test_bridge_helper_loads_nvm_and_signals_exit(self):
         nvm = self.home / '.nvm'
         nvm.mkdir()
-        (nvm / 'nvm.sh').write_text('export TEST_NVM_LOADED=yes\n')
+        self.nvm_fixture(nvm)
         self.env['NVM_DIR'] = str(nvm)
         self.package_fixture('[[ $TEST_NVM_LOADED == yes ]] || exit 99; exit 23')
         self.stub('tmux', 'printf "%s\n" "$*" >> "$CALLS"')
@@ -280,7 +337,7 @@ class BootstrapTests(unittest.TestCase):
     def test_one_shot_prints_reminder_before_foreground_bridge(self):
         nvm = self.home / '.nvm'
         nvm.mkdir()
-        (nvm / 'nvm.sh').write_text('export TEST_NVM_LOADED=yes\n')
+        self.nvm_fixture(nvm)
         self.env['NVM_DIR'] = str(nvm)
         self.stub('systemctl', 'printf "inactive\\n"; exit 3')
         self.stub('tmux', '[[ $* == "has-session -t =desktop-commander" ]] || touch "$CALLS"; exit 1')
@@ -475,7 +532,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(self.run_script('check-requirements.sh', 'invalid').returncode, 2)
         result = self.run_script('setup.sh', '--preview')
         self.assertEqual(result.returncode, 1)
-        self.assertIn('managed unit v1', result.stdout)
+        self.assertIn('managed unit v2', result.stdout)
         self.assertEqual(list(self.home.iterdir()), [rc])
         result = self.run_script('setup.sh', '--install-service')
         self.assertEqual(result.returncode, 1)
@@ -604,7 +661,7 @@ class BootstrapTests(unittest.TestCase):
         failed = self.run_script('setup.sh', '--install-service')
         self.assertEqual(failed.returncode, 7, failed.stderr)
         self.assertIn('Rerun --install-service', failed.stderr)
-        self.assertIn('managed unit v1', unit.read_text())
+        self.assertIn('managed unit v2', unit.read_text())
         self.assertTrue(pending.exists())
         self.assertEqual(backup.read_text(), 'previous unit\n')
         self.assertEqual(backup.stat().st_mode & 0o777, 0o640)
@@ -627,7 +684,7 @@ class BootstrapTests(unittest.TestCase):
     def test_service_preview_install_update(self):
         unit = self.home / '.config/systemd/user/desktop-commander.service'
         result = self.run_script('setup.sh')
-        self.assertIn('managed unit v1', result.stdout)
+        self.assertIn('managed unit v2', result.stdout)
         self.assertFalse(unit.exists())
         self.assertFalse(self.calls.exists())
         self.assertFalse((self.home / '.local/state/codex-starter-kit').exists())
@@ -644,7 +701,8 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn('Restart=always', unit.read_text())
         self.assertIn('StartLimitBurst=5', unit.read_text())
         self.assertIn('KillMode=process', unit.read_text())
-        self.assertIn('--service\n', unit.read_text())
+        self.assertIn('TimeoutStartSec=420', unit.read_text())
+        self.assertRegex(unit.read_text(), r'ExecStartPre=.* --update\nExecStart=.* --service\n')
         self.assertIn('--readiness\n', unit.read_text())
         self.assertIn('--service-result\n', unit.read_text())
         self.assertNotIn('npm', unit.read_text())

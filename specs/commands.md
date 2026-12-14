@@ -33,19 +33,12 @@ de Codex relèvent de la configuration du compte d’exécution. Voir la
 - `!go` applique les mêmes conditions que GO. Une proposition explicite,
   unique et toujours en attente est nécessaire. L’approbation est liée à cette
   proposition et ne peut pas être réutilisée.
-- `!abort` consulte le registre avec `manual-task.sh status` et peut compléter
-  la lecture avec `batch.sh status BATCH_ID` pour un lot déjà identifié.
-  L’assistant établit le lien avec la conversation, demande une sélection en
-  cas d’ambiguïté et s’abstient en l’absence de correspondance. Une action
-  d’arrêt prise en charge exige une confirmation distincte par `Y` ou `N`,
-  sans valeur par défaut. Après `Y`, l’assistant vérifie de nouveau la cible et
-  le mécanisme avant d’agir.
-- Le kit fournit `cancel-quota-wait.sh TASK_ID` pour une attente de quota
-  identifiée par son ID complet. Il ne fournit pas de commande générale
-  d’arrêt ciblé pour un agent ou un lot en cours d’exécution. Une demande
-  d’annulation acceptée ne prouve pas l’arrêt. L’assistant vérifie le résultat
-  au moyen d’un état officiel ou d’une fin d’exécution corrélée. Aucun
-  changement effectué par la tâche n’est annulé.
+- `!abort` autorise directement l’annulation par le Task Manager. La
+  sélection est nécessaire seulement si plusieurs cibles correspondent. Le
+  projet canonique, la clé de conversation utilisée au lancement et l’ID
+  complet doivent correspondre. L’état du Task Manager distingue la demande
+  enregistrée de la fin de l’exécution. Les modifications partielles sont
+  conservées. Voir le [contrat d’annulation](emergency-abort.md).
 - Le texte suffit pour accomplir chaque interaction. Les boutons natifs,
   quand l’interface les propose, suivent les mêmes contrôles. Le bouton
   Refresh déclenche un nouveau tour avec les mêmes arguments et le même projet.

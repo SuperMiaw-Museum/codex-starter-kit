@@ -12,6 +12,7 @@ import time
 from batch_state import (
     Attempt, TopologicalSorter, sync_directory, union_resources,
 )
+import emergency_abort
 import project_lock
 import run_codex
 
@@ -88,9 +89,19 @@ def show_status(directory, state):
     rows = [task_row(directory, state, rank, live=True)
             for rank in range(len(state['manifest']['tasks']))]
     statuses = {row['status'] for row in rows}
+    aborted = (directory / 'aborted.json').exists()
+    if aborted:
+        for row in rows:
+            if row['status'] == 'pending' or row.get('result', {}).get('kind') == 'cancelled':
+                row['status'] = 'cancelled'
     status = next(value for value in ('unknown', 'failed', 'running', 'pending', 'succeeded')
                   if value in statuses)
-    print(json.dumps(dict(version=2, batch_id=state['batch_id'], status=status, tasks=rows)))
+    if aborted and status not in ('running', 'unknown'):
+        status = 'cancelled'
+    report = dict(version=2, batch_id=state['batch_id'], status=status, tasks=rows)
+    if aborted:
+        report['cancellation_requested'] = True
+    print(json.dumps(report))
     return 0
 
 
@@ -118,6 +129,11 @@ def conflict(resources, other):
 
 
 def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lock_dir, cancelled):
+    stopped = (emergency_abort.Cancellation(cancelled, batch=directory)
+               if (directory / 'conversation.json').exists()
+               else cancelled)
+    if stopped():
+        return 128 + stopped()
     tasks = state['manifest']['tasks']
     ranks = {task['id']: rank for rank, task in enumerate(tasks)}
     graph = TopologicalSorter({task['id']: task['depends_on'] for task in tasks})
@@ -186,10 +202,10 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
         while True:
             observe()
             forward_signal()
-            if not failure and not cancelled():
+            if not failure and not stopped():
                 collect_ready()
                 blocked = []
-                while ready and len(active) < limit and not failure and not cancelled():
+                while ready and len(active) < limit and not failure and not stopped():
                     rank = heapq.heappop(ready)
                     task = tasks[rank]
                     resources = project_lock.execution_resources(state['resources'][task['id']]['roots'])
@@ -217,16 +233,17 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                         if observe():
                             heapq.heappush(ready, rank)
                             break
-                        if cancelled():
-                            break
-                        attempt.claim()
-                        args = [sys.executable, '-B', str(Path(__file__).with_name('batch.py')),
-                                '--v2-worker', str(directory), str(rank), str(cap), str(index),
-                                str(batch_fd), str(policy_fd), str(slot_fd),
-                                *(str(resource_fds[name]) for name in sorted(union))]
-                        child = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True,
-                                                 pass_fds=(batch_fd, policy_fd, slot_fd,
-                                                           *resource_fds.values()))
+                        with emergency_abort.launch_gate(stopped) as admitted:
+                            if not admitted:
+                                break
+                            attempt.claim()
+                            args = [sys.executable, '-B', str(Path(__file__).with_name('batch.py')),
+                                    '--v2-worker', str(directory), str(rank), str(cap), str(index),
+                                    str(batch_fd), str(policy_fd), str(slot_fd),
+                                    *(str(resource_fds[name]) for name in sorted(union))]
+                            child = subprocess.Popen(args, stdin=subprocess.DEVNULL, start_new_session=True,
+                                                     pass_fds=(batch_fd, policy_fd, slot_fd,
+                                                               *resource_fds.values()))
                         active[rank] = child, lease, resources, index
                         started = True
                     except (OSError, ValueError) as error:
@@ -238,8 +255,8 @@ def schedule(directory, state, batch_fd, resource_fds, union, cap, policy_fd, lo
                             lease.close()
                 for rank in blocked:
                     heapq.heappush(ready, rank)
-            if not active and (failure or cancelled() or not graph.is_active()):
-                return failure or (128 + cancelled() if cancelled() else 0)
+            if not active and (failure or stopped() or not graph.is_active()):
+                return failure or (128 + stopped() if stopped() else 0)
             if active or ready:
                 time.sleep(INTERVAL)
             else:
@@ -279,11 +296,14 @@ def worker(directory, state, rank, cap, index, batch_fd, policy_fd, slot_fd, fds
         print(f'Batch worker identity unavailable: {error}', file=sys.stderr)
     prompt = task['prompt'].encode('utf-8')
     inputs = run_codex.task_from_prompt(attempt.project, None, prompt, prompt)
+    stopped = (emergency_abort.Cancellation(cancelled, batch=directory)
+               if (directory / 'conversation.json').exists()
+               else cancelled)
     result = run_codex.run_task(
-        inputs, None, False, cancelled, batch_host_fds=(policy_fd, slot_fd),
+        inputs, None, False, stopped, batch_host_fds=(policy_fd, slot_fd),
         repositories=project_lock.repository_selection(task['repositories_ro'], task['repositories_rw']),
         snapshot=state['resources'][task['id']],
         resource_fds=dict(zip(sorted(union), fds)),
-        reserved_modes=union, session_record=attempt.claim_path)
+        reserved_modes=union, session_record=attempt.claim_path, batch=directory)
     attempt.finish(result)
     return result.exit_code

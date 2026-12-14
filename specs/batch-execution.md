@@ -314,3 +314,11 @@ d’autres comptes ou hôtes échappent à cette coordination.
 Les [tests CLI hors ligne](../tests/test_batch_cli.py) et les
 [tests de persistance](../tests/test_batch_state.py) utilisent des états
 temporaires et un exécutable Codex simulé pour les lancements.
+
+## Annulation d’urgence
+
+Un batch associé à une conversation peut être annulé via le
+[Task Manager](emergency-abort.md) lorsque toutes ses tâches relèvent du
+projet principal indiqué. Le marqueur durable ferme l’admission et la reprise.
+Le statut distingue les tentatives terminées, les tâches annulées et les
+tentatives dont l’arrêt reste inconnu.

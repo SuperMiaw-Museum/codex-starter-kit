@@ -46,6 +46,12 @@ when the human requests edits. Use Codex for substantial implementation,
 refactoring, tests, or when explicitly requested. If uncertain, propose a
 choice rather than silently launching an agent.
 
+For Task Manager cancellation, generate one random 32-character lowercase
+hexadecimal conversation ID and retain it in the current conversation. Pass
+it as `CODEX_STARTER_KIT_CONVERSATION` to each direct or batch launch and scoped
+Task Manager call. Use the workflow in `skills/COMMANDS.md` when the human sends
+`!abort`.
+
 For Codex work on the worker, confirm the absolute bundle and project paths, read project AGENTS.md,
 and delegate through `bootstrap/orchestration/run-codex.sh` with a self-contained task
 file or `--task` argument. Declare every authorized external dependency with

@@ -39,7 +39,7 @@ and follows all its normal guards.
 | `!commit` | Suggest one commit subject based on actual changes. |
 | `!remaining` | List work and checks still needed. |
 | `!go` | Approve the explicit pending execution proposal, as with conversational GO. |
-| `!abort` | List active executions and begin the targeted cancellation workflow. |
+| `!abort` | Cancel a task or batch in the current conversation and project. |
 
 ## !status [short|complete]
 
@@ -108,41 +108,26 @@ button click cannot launch it twice.
 
 ## !abort
 
-1. List visible active executions using the worker's supported read-only
-   interfaces, such as `bootstrap/orchestration/manual-task.sh status` for the
-   shared registry and `bootstrap/orchestration/batch.sh status BATCH_ID` for a
-   batch ID already known to this conversation. Use the verified worker and
-   bundle paths. Report unavailable or incomplete status separately from an
-   empty list. A manual entry records manual work and a batch state such as
-   `pending` or `unknown` alone does not establish a running execution.
-   A task row marked `running` establishes a verified live batch worker.
-2. Correlate candidates to this conversation using known execution identifiers
-   or matching launch evidence. Never assume a shared project name, a shortened
-   ID, or being the only active entry proves a match. If several plausible
-   candidates remain, ask the human to select one before confirming. With no
-   match or insufficient evidence to identify a specific target, report that
-   limit and take no action. Use native selection controls if available, with
-   textual choices in all cases. Selection does not authorize cancellation.
-3. Identify the selected execution, the supported stop action, and its effect.
-   Ask for an explicit `Y` or `N` in a separate reply even for a unique target.
-   Offer native Y and N buttons when available, bound to that confirmation,
-   with neither preselected. Proceed only on an explicit Y for that pending
-   target and action. N declines. Ambiguous, missing, unrelated, or stale
-   responses authorize nothing. Close the confirmation after Y or N so a
-   repeated reply cannot request another stop. If no safe official stop is
-   available, report the limitation and leave the execution alone.
-4. After Y, revalidate the target and stop mechanism against current evidence.
-   If either has materially changed, do not act on the earlier confirmation.
-   Use only a documented, authorized, target-specific stop. In this kit,
-   `bootstrap/orchestration/cancel-quota-wait.sh TASK_ID` applies only to a
-   pending automatic quota retry and requires the full task ID from the
-   matching wait notice. It cannot stop actively executing Codex. The kit
-   exposes no general targeted cancellation command for running workers or
-   batches. Do not use global cancellation, arbitrary process signals,
-   service restarts, manual END, or state edits as substitutes.
-5. After requesting the stop, check the exact target's outcome using official
-   status or correlated terminal evidence. A successful cancellation request
-   alone does not establish that the target stopped. For quota waits, report
-   cancellation only with correlated terminal evidence of the cancelled wait.
-   If the result is still pending or cannot be verified, report that and wait
-   for a human-requested follow-up. Never poll automatically or roll back work.
+`!abort` directly authorizes cancellation. Use the same verified worker,
+absolute bundle and canonical primary project as the launch. Use the
+conversation's `CODEX_STARTER_KIT_CONVERSATION` value on every Task Manager
+call. Keep one randomly generated 32-character lowercase hexadecimal value
+per conversation and supply it when launching through `run-codex.sh` or
+`batch.sh`. Keep full task and batch IDs from launch evidence.
+
+Call `bootstrap/orchestration/task-manager.sh PROJECT list` for direct tasks.
+For batches already identified in this conversation use
+`task-manager.sh PROJECT status batch BATCH_ID`. If several candidates match
+and the user has not identified one, ask for a selection using the available
+native selection control or text. With one match, proceed immediately. If no
+candidate matches or status is unavailable, report that. Never substitute a
+partial ID, another project, a global cancel command, or a process signal.
+
+Request cancellation of a direct task with `task-manager.sh PROJECT abort task TASK_ID` or
+`task-manager.sh PROJECT abort batch BATCH_ID` for a batch. Batch workers use
+their batch ID for cancellation. Report the scoped result using
+`status task TASK_ID` or `status batch BATCH_ID` with the same project and
+conversation. A recorded request is pending until the execution ends. Report
+`unknown` when termination cannot be verified. Preserve partial work. An older
+launch without the conversation value, a manual record, or a batch containing
+tasks from multiple primary projects is outside this interface.

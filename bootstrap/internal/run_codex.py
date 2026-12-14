@@ -19,6 +19,7 @@ import time
 from batch_state import Attempt, RunResult
 from bubblewrap_exec import sealed_input
 from codex_notice import terminal_text
+import emergency_abort
 import project_lock
 import quota_recovery
 import task_registry
@@ -121,7 +122,7 @@ def enable_subreaper():
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
 
-def descendants_quiescent():
+def descendants_quiescent(cancelled=None):
     deadline = time.monotonic() + DESCENDANT_GRACE
     final_reaps = 256
     while True:
@@ -129,7 +130,15 @@ def descendants_quiescent():
             pid, _ = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return True
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        if isinstance(cancelled, emergency_abort.Cancellation) and cancelled.requested():
+            escalation = cancelled.escalation
+            escalation.step(now)
+            if escalation.expired(now, DESCENDANT_GRACE):
+                return False
+            deadline = max(deadline, escalation.started + escalation.interrupt_grace
+                           + escalation.terminate_grace + DESCENDANT_GRACE)
+        remaining = deadline - now
         if not pid:
             if remaining <= 0:
                 return False
@@ -166,12 +175,28 @@ def child_snapshot():
 def probe(command, project, env, cancelled):
     try:
         with tempfile.TemporaryFile() as output:
-            child = subprocess.Popen(command, cwd=project, env=env, stdout=output,
-                                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     start_new_session=True)
+            with emergency_abort.launch_gate(cancelled) as admitted:
+                if not admitted:
+                    return None
+                child = subprocess.Popen(command, cwd=project, env=env, stdout=output,
+                                         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
             deadline = time.monotonic() + 3
-            while child.poll() is None:
-                if cancelled() or time.monotonic() >= deadline:
+            escalation = cancelled.escalation if isinstance(cancelled, emergency_abort.Cancellation) else None
+            while True:
+                now = time.monotonic()
+                exited = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                if escalation and cancelled.requested():
+                    live = escalation.step(now)
+                    if exited and not live:
+                        child.wait()
+                        return None
+                    if escalation.expired(now, SIGNAL_GRACE):
+                        return None
+                elif exited:
+                    child.wait()
+                    break
+                elif cancelled() or now >= deadline:
                     send_group(child.pid, signal.SIGKILL)
                     child.wait(timeout=SIGNAL_GRACE)
                     return None
@@ -212,7 +237,7 @@ def capture_error(reason):
 
 
 def cancelled_result(number, process_exit=None, *, capture_failed=False):
-    return RunResult('cancelled', 128 + number, process_exit=process_exit, signal=number,
+    return RunResult('cancelled', 128 + number, process_exit=process_exit, signal=int(number),
                      capture_failed=capture_failed)
 
 
@@ -222,14 +247,19 @@ def execute(command, project, env, task_file, metadata, cancelled, session_file=
     if protected and metadata is None:
         raise ValueError('Protected execution requires captured output')
     parser = None
+    escalation = cancelled.escalation if isinstance(cancelled, emergency_abort.Cancellation) else None
     with (sealed_input(task_file) if protected else task_file.open('rb')) as stdin:
-        if cancelled():
-            return cancelled_result(cancelled())
         try:
-            child = subprocess.Popen(command, cwd=project, env={} if protected else env, stdin=stdin,
-                                     stdout=subprocess.PIPE if metadata else None,
-                                     stderr=subprocess.PIPE if protected else None,
-                                     start_new_session=True, pass_fds=() if protected else lock_fds)
+            with emergency_abort.launch_gate(cancelled) as admitted:
+                if not admitted:
+                    child = None
+                else:
+                    child = subprocess.Popen(command, cwd=project, env={} if protected else env, stdin=stdin,
+                                             stdout=subprocess.PIPE if metadata else None,
+                                             stderr=subprocess.PIPE if protected else None,
+                                             start_new_session=True, pass_fds=() if protected else lock_fds)
+            if child is None:
+                return cancelled_result(cancelled())
         except OSError as error:
             print(f'Could not launch Codex: {error}', file=sys.stderr, flush=True)
             return RunResult('infrastructure_error',
@@ -264,15 +294,22 @@ def execute(command, project, env, task_file, metadata, cancelled, session_file=
             # Keep the session leader unreaped until all group signals are sent.
             # Its PID cannot be reused while it is still our waitable child.
             exited = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-            number = cancelled()
-            if number and cancel_deadline is None:
+            emergency = escalation is not None and cancelled.requested()
+            number = signal.SIGINT if emergency else (cancelled.base() if escalation else cancelled())
+            if emergency:
+                excluded = (parser.pid,) if parser and parser.returncode is None else ()
+                live = escalation.step(now, exclude=excluded)
+                cancel_complete = exited and not live
+                if not cancel_complete and escalation.expired(now, SIGNAL_GRACE):
+                    raise subprocess.TimeoutExpired(command, now - escalation.started)
+            elif number and cancel_deadline is None:
                 cancel_deadline = now + SIGNAL_GRACE
                 cancel_complete = not send_group(child.pid, number)
-            if cancel_deadline is not None and not cancel_complete:
+            if not emergency and cancel_deadline is not None and not cancel_complete:
                 if now >= cancel_deadline:
                     send_group(child.pid, signal.SIGKILL)
                     cancel_complete = True
-            if cancel_complete and not exited and now >= cancel_deadline + SIGNAL_GRACE:
+            if not emergency and cancel_complete and not exited and now >= cancel_deadline + SIGNAL_GRACE:
                 raise subprocess.TimeoutExpired(command, 2 * SIGNAL_GRACE)
             if exited and exit_deadline is None:
                 exit_deadline = now + CAPTURE_GRACE
@@ -301,7 +338,7 @@ def execute(command, project, env, task_file, metadata, cancelled, session_file=
                     report_capture_error('parser exited before consuming Codex output')
                     capture_failed = True
             capture_done = not metadata or drained
-            if exited and (cancel_deadline is None or cancel_complete):
+            if exited and ((not emergency and cancel_deadline is None) or cancel_complete):
                 if capture_done and stderr_drained:
                     break
                 if now >= exit_deadline:
@@ -427,7 +464,12 @@ def execute_with_quota_recovery(command, project, env, task_file, metadata, canc
 
     def prepare():
         if snapshot is not None:
-            verify_snapshot(project, snapshot, 'Repository resources changed before quota recovery')
+            message = 'Repository resources changed before quota recovery'
+            try:
+                verify_snapshot(project, snapshot, message)
+            except (OSError, ValueError):
+                diagnose(message)
+                raise
         with os.fdopen(os.open(continuation, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
             stream.write(quota_recovery.CONTINUATION)
             if snapshot is not None:
@@ -468,6 +510,11 @@ def execute_with_quota_recovery(command, project, env, task_file, metadata, canc
     return result
 
 
+def abort_graces():
+    escalation = emergency_abort.Escalation()
+    return escalation.interrupt_grace, escalation.terminate_grace
+
+
 def pane_worker(directory):
     """Run inside tmux; the outer supervisor owns registry transitions."""
     command, project, capture, token, resume, snapshot = json.loads((directory / 'launch.json').read_text())
@@ -481,6 +528,9 @@ def pane_worker(directory):
             except (FileNotFoundError, ValueError):
                 return 0
 
+        if token and emergency_abort.conversation():
+            cancelled = emergency_abort.Cancellation(cancelled, token=token)
+
         def report_capture_error(reason):
             try:
                 (directory / 'capture-error').write_text(str(reason))
@@ -488,21 +538,27 @@ def pane_worker(directory):
                 pass
             capture_error(reason)
 
+        quiescent = None
         try:
             # tmux closes inherited descriptors. The pane owns its host lease.
             with project_lock.host_execution(project_lock.host_cap()) as host_fds:
-                code = execute_with_quota_recovery(
-                    command, Path(project), os.environ, directory / 'task',
-                    directory / 'metadata' if capture else None, cancelled, directory / 'session-id',
-                    report_capture_error, lock_fds=host_fds, token=token, resume=resume,
-                    snapshot=snapshot).exit_code
+                try:
+                    code = execute_with_quota_recovery(
+                        command, Path(project), os.environ, directory / 'task',
+                        directory / 'metadata' if capture else None, cancelled, directory / 'session-id',
+                        report_capture_error, lock_fds=host_fds, token=token, resume=resume,
+                        snapshot=snapshot).exit_code
+                finally:
+                    quiescent = descendants_quiescent(cancelled)
         except project_lock.ProjectBusy as error:
             (directory / 'admission-error').write_text(f'BUSY: {error}\n')
             code = project_lock.BUSY_EXIT
         except (OSError, ValueError) as error:
             print(f'Could not launch Codex: {error}', file=sys.stderr, flush=True)
             code = 127
-        if descendants_quiescent():
+        if quiescent is None:
+            quiescent = descendants_quiescent(cancelled)
+        if quiescent:
             (directory / 'quiescent').touch()
         else:
             code = project_lock.UNKNOWN_EXIT
@@ -515,6 +571,7 @@ def pane_worker(directory):
 def inspect(tmux, directory, name, project, command, capture, env, cancelled, token, resume, snapshot):
     socket = directory / 'socket'
     tmux = [tmux, '-S', str(socket)]
+    stop_server = True
     (directory / 'launch.json').write_text(json.dumps([command, str(project), capture, token, resume, snapshot]))
     try:
         launched = subprocess.run(
@@ -531,8 +588,11 @@ def inspect(tmux, directory, name, project, command, capture, env, cancelled, to
             number = cancelled()
             if number and deadline is None:
                 (directory / 'cancel').write_text(str(number))
-                deadline = time.monotonic() + SIGNAL_GRACE + CAPTURE_GRACE + 1
+                grace = sum(abort_graces()) if isinstance(cancelled, emergency_abort.Cancellation) else 0
+                deadline = time.monotonic() + grace + SIGNAL_GRACE + CAPTURE_GRACE + DESCENDANT_GRACE + 1
             if deadline is not None and time.monotonic() >= deadline:
+                if isinstance(cancelled, emergency_abort.Cancellation) and cancelled.requested():
+                    stop_server = False
                 return 128 + number
             if (directory / 'status').exists():
                 admission_error = directory / 'admission-error'
@@ -554,8 +614,9 @@ def inspect(tmux, directory, name, project, command, capture, env, cancelled, to
             time.sleep(0.15)
     finally:
         try:
-            subprocess.run([*tmux, 'kill-server'], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=2)
+            if stop_server:
+                subprocess.run([*tmux, 'kill-server'], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -565,7 +626,11 @@ def attachment(directory, name):
 
 
 def supervise(project, resume, body, label, full, executable, tmux, cancelled, lock_fds,
-              protected_command=None, *, snapshot, session_record=None):
+              protected_command=None, *, snapshot, session_record=None, batch=None):
+    scope_id = emergency_abort.conversation()
+    if scope_id:
+        abort_graces()
+    scope = [scope_id, str(project)] if scope_id else None
     env = dict(os.environ)
     env['PATH'] = str(Path(executable).parent) + os.pathsep + env.get('PATH', os.defpath)
     registered_token = None
@@ -602,9 +667,14 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
                     project.name or '/', label, pid=os.getpid(),
                     resume=resume.lower() if resume else None,
                     show_full_prompt=full and not protected_command,
-                    inspect_command=attachment(directory, name) if tmux else '', notify=notify)
+                    inspect_command=attachment(directory, name) if tmux else '', notify=notify,
+                    scope=scope, batch_id=batch.name if batch else None)
+                if scope:
+                    cancelled = emergency_abort.Cancellation(cancelled, token=registered_token, batch=batch)
             except (OSError, ValueError, TypeError, KeyError) as error:
                 print(f'Task registry: {error}', file=sys.stderr)
+                if scope:
+                    return result
             if not cancelled():
                 fenced = True
                 fences.arm(project_lock.execution_resources(snapshot['roots']))
@@ -643,7 +713,7 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
         finally:
             if fenced:
                 try:
-                    if (descendants_quiescent()
+                    if (descendants_quiescent(None if tmux else cancelled)
                             and (not tmux_started or (directory / 'quiescent').is_file())):
                         fences.clear()
                     else:
@@ -655,14 +725,18 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
                     if observed:
                         print('Observed children: ' + ', '.join(observed), file=sys.stderr, flush=True)
                     result = RunResult('unknown', project_lock.UNKNOWN_EXIT, process_exit=result.process_exit,
-                                       signal=result.signal, stage='quiescence', capture_failed=result.capture_failed)
+                                       signal=int(result.signal) if result.signal else None, stage='quiescence', capture_failed=result.capture_failed)
                 finally:
                     fences.close()
             if registered_token:
                 try:
-                    task_registry.end(registered_token, result.exit_code, metadata=metadata, notify=notify,
+                    end_code = task_registry.end(registered_token, result.exit_code, metadata=metadata, notify=notify,
                                       quota_enabled=env.get('CODEX_STARTER_KIT_LIMIT_REMINDER') == '1',
-                                      codex_cwd=project)
+                                      codex_cwd=project, cancelled=result.kind == 'cancelled',
+                                      uncertain=result.kind == 'unknown')
+                    if end_code == 130 and result.exit_code != end_code:
+                        result = cancelled_result(signal.SIGINT, result.process_exit,
+                                                  capture_failed=result.capture_failed)
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     print(f'Task registry: {error}', file=sys.stderr)
             print(f'SANDBOX_HANDOFF_EXIT_CODE={result.exit_code}', flush=True)
@@ -671,7 +745,7 @@ def supervise(project, resume, body, label, full, executable, tmux, cancelled, l
 
 def run_task(task, reservation_fd, live, cancelled, isolation=None, *, batch_host_fds=None,
              repositories=None, snapshot=None, resource_fds=None, reserved_modes=None, session_record=None,
-             write_scopes=None):
+             write_scopes=None, batch=None):
     if cancelled():
         return cancelled_result(cancelled())
     if batch_host_fds is not None and ((reservation_fd is None and resource_fds is None)
@@ -720,7 +794,7 @@ def run_task(task, reservation_fd, live, cancelled, isolation=None, *, batch_hos
                     protected_command = isolation.command(task[1])
                 return supervise(*task, os.path.abspath(executable), tmux, cancelled,
                                  lock_fds,
-                                 protected_command, snapshot=snapshot, session_record=session_record)
+                                 protected_command, snapshot=snapshot, session_record=session_record, batch=batch)
             except (OSError, ValueError) as error:
                 print(f'Codex handoff: {error}', file=sys.stderr)
                 return RunResult('infrastructure_error', 2, stage='handoff')
