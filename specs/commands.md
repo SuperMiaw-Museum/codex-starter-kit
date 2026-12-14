@@ -21,7 +21,12 @@ de Codex relèvent de la configuration du compte d’exécution. Voir la
   réussie, ou depuis le début de la conversation en son absence. Git sert
   uniquement à la vérification facultative, jamais à définir le périmètre.
   Les changements étrangers sont exclus. Sous NO_GIT, seules les preuves
-  non-Git sont utilisées. Sans nouveau changement, la dernière suggestion
+  non-Git sont utilisées. Avant de conclure à l’absence de changements,
+  vérifier les exécutions déléguées connues non encore résumées via les
+  interfaces de lecture du gestionnaire de tâches et leurs résultats.
+  Conserver les exécutions non résolues au-delà des checkpoints. Un code
+  de sortie réussi ne suffit pas à prouver une modification. Signaler
+  les résultats non vérifiables. Sans nouveau changement, la dernière suggestion
   est retournée sans avancer le checkpoint. En l’absence de preuves
   suffisantes, signaler la limite. La commande ne réalise aucune opération
   de stage, commit ou push.

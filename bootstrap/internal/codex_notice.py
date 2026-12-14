@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from duration import format_duration
+
 
 QUOTA_WINDOWS = (('primary', 300, '⏱️ Codex 5-hour'), ('secondary', 10080, '📅 Codex weekly'))
 QUOTA_STALE_AFTER = 15 * 60
@@ -203,13 +205,6 @@ def write_quota_cache(cache, home, snapshot):
         pass
 
 
-def quota_duration(seconds):
-    hours, minutes = divmod(seconds // 60, 60)
-    days, hours = divmod(hours, 24)
-    parts = ((days, 'd'), (hours, 'h'), (minutes, 'm'))
-    return ' '.join(f'{amount}{unit}' for amount, unit in parts if amount) or f'{seconds}s'
-
-
 def quota_reminder(home, cache):
     now = time.time()
     cached = read_quota_cache(cache, home, now)
@@ -229,14 +224,14 @@ def quota_reminder(home, cache):
     if stamp > now:
         return QUOTA_UNAVAILABLE
     age = now - stamp
-    heading = f'Usage snapshot: {quota_duration(int(age))} ago'
+    heading = f'Usage snapshot: {format_duration(int(age))} ago'
     if any(reset <= now for _, reset in windows):
         return (heading + ' (expired)',)
     if age >= QUOTA_STALE_AFTER:
         return (heading + ' (stale)',)
     lines = [heading]
     for (_, _, label), (used, reset) in zip(QUOTA_WINDOWS, windows):
-        countdown = quota_duration(math.ceil((reset - now) / 60) * 60)
+        countdown = format_duration(math.ceil(reset - now))
         remaining = f'{100 - used:.2f}'.rstrip('0').rstrip('.')
         lines.append(f'{label}: {remaining}% remaining · resets in {countdown}')
     return tuple(lines)

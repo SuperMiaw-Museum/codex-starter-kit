@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 
 BOOTSTRAP = Path(__file__).resolve().parents[1] / 'bootstrap'
@@ -169,7 +170,8 @@ class RealCodexExecTests(unittest.TestCase):
                 f'Path({str(locks)!r})'))
             spec = importlib.util.spec_from_file_location('fixture_lock', lock_source)
             locking = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(locking)
+            with patch.object(sys, 'path', [str(lock_source.parent), *sys.path]):
+                spec.loader.exec_module(locking)
             registry = bundle / 'internal/task_registry.py'
             registry.write_text(registry.read_text().replace(
                 "Path('/tmp') / f'codex-starter-kit-tasks-{os.getuid()}'",

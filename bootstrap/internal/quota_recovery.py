@@ -8,7 +8,8 @@ import shlex
 import time
 
 from batch_state import unique_object
-from codex_notice import notice_log_fd, quota_duration, session_candidates, session_id
+from codex_notice import notice_log_fd, session_candidates, session_id
+from duration import format_duration
 import task_registry
 
 CONTINUATION = (
@@ -240,7 +241,8 @@ def wait(token, reset, cancelled, notify, log, prepare):
                 return task_registry.quota_wait(token, claim=True)
             now = time.monotonic()
             if now - last_log >= log_interval(remaining):
-                log(f'Codex quota wait | task: {token} | {quota_duration(math.ceil(remaining))} remaining')
+                countdown = format_duration(math.ceil(remaining))
+                log(f'Codex quota wait | task: {token} | {countdown} remaining')
                 last_log = now
             time.sleep(min(1, remaining))
     finally:

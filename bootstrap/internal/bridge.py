@@ -6,12 +6,12 @@ import signal
 import subprocess
 import sys
 
+from desktop_commander import current_command, main as maintenance
 from remote_control import BOOTSTRAP, SERVICE, service_status, show_reminder
 
 
 SESSION = 'desktop-commander'
 EXIT_CHANNEL = 'desktop-commander-exit'
-BRIDGE = ['npx', '@wonderwhy-er/desktop-commander@latest', 'remote']
 BUSY = {'active', 'activating', 'reloading', 'deactivating', 'refreshing'}
 
 
@@ -32,7 +32,7 @@ def with_toolchain(bash, command):
             str(BOOTSTRAP / 'internal/.common-env.sh'), *command]
 
 
-def foreground(bash):
+def launch(bash, *, foreground):
     try:
         fd = os.open(BOOTSTRAP, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as error:
@@ -42,20 +42,22 @@ def foreground(bash):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            print('Could not lock this checkout. A one-shot bridge may already be starting or running.',
+            print('Could not lock this checkout. A Desktop Commander bridge may already be starting or running.',
                   file=sys.stderr)
             return 1
-        status = service_status('')
-        if status in BUSY:
-            print(f'{SERVICE} is {status}. Stop it before starting a one-shot bridge.',
-                  file=sys.stderr)
-            return 1
+        if foreground:
+            status = service_status('')
+            if status in BUSY:
+                print(f'{SERVICE} is {status}. Stop it before starting a one-shot bridge.',
+                      file=sys.stderr)
+                return 1
         if command_status(['tmux', 'has-session', '-t', f'={SESSION}'], quiet=True) == 0:
             print('The desktop-commander tmux session already exists. Use or stop it first.',
                   file=sys.stderr)
             return 1
         os.set_inheritable(fd, True)
-        command = with_toolchain(bash, [sys.executable, '-B', __file__, '--launch-foreground'])
+        mode = '--launch-foreground' if foreground else '--launch-local'
+        command = with_toolchain(bash, [sys.executable, '-B', __file__, mode])
         os.execv(bash, command)
     except OSError as error:
         print(error, file=sys.stderr)
@@ -64,14 +66,16 @@ def foreground(bash):
         os.close(fd)
 
 
-def launch_foreground():
+def launch_local(*, reminder=False):
     try:
-        show_reminder()
-    except OSError:
-        return 1
-    try:
-        os.execvp(BRIDGE[0], BRIDGE)
-    except OSError as error:
+        if reminder:
+            show_reminder()
+        command = current_command()
+        with open(os.devnull, 'rb') as stdin:
+            os.dup2(stdin.fileno(), sys.stdin.fileno())
+        os.environ['CI'] = 'true'
+        os.execv(command[0], command)
+    except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 127 if isinstance(error, FileNotFoundError) else 126
 
@@ -92,7 +96,8 @@ def inside_tmux(bash):
                 for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
     try:
         try:
-            with subprocess.Popen(with_toolchain(bash, BRIDGE)) as process:
+            with subprocess.Popen(with_toolchain(
+                    bash, [sys.executable, '-B', __file__, '--launch-local'])) as process:
                 if received is not None:
                     process.send_signal(received)
                 code = process.wait()
@@ -110,8 +115,15 @@ def inside_tmux(bash):
 
 def main(bash, args):
     mode = args[0] if args else ''
+    if mode == '--update':
+        command = [sys.executable, '-B', __file__, '--update-local']
+        os.execv(bash, with_toolchain(bash, command))
+    if mode == '--service':
+        return launch(bash, foreground=False)
+    if mode in ('--readiness', '--service-result'):
+        return maintenance(mode)
     if mode == '--foreground':
-        return foreground(bash)
+        return launch(bash, foreground=True)
     if mode == '--inside-tmux':
         return inside_tmux(bash)
     code = command_status(['tmux', 'new-session', '-d', '-s', SESSION,
@@ -124,7 +136,11 @@ def main(bash, args):
 if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['--launch-foreground']:
-            sys.exit(launch_foreground())
+            sys.exit(launch_local(reminder=True))
+        if sys.argv[1:] == ['--launch-local']:
+            sys.exit(launch_local())
+        if sys.argv[1:] == ['--update-local']:
+            sys.exit(maintenance('--update'))
         sys.exit(main(sys.argv[1], sys.argv[2:]))
     except KeyboardInterrupt:
         sys.exit(128 + signal.SIGINT)

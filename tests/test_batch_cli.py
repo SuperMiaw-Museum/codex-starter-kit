@@ -466,7 +466,7 @@ def resource_admission(directory):
             if timeout:
                 stdout, stderr = child.communicate(timeout=8)
                 self.assertEqual(child.returncode, 75, (stdout, stderr))
-                self.assertEqual(stderr.strip(), 'BUSY: resource admission timeout after 15 seconds')
+                self.assertEqual(stderr.strip(), 'BUSY: resource admission timeout after 15s')
                 self.assertTrue((self.root / 'admission-deadline').exists())
         if timeout:
             self.assertFalse((self.project / 'order').exists())

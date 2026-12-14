@@ -31,11 +31,15 @@ def render_unit(home):
     return (
         '# codex-starter-kit managed unit v1\n'
         '[Unit]\nDescription=Desktop Commander Remote\n'
-        'After=network-online.target\nWants=network-online.target\n\n'
-        '[Service]\nType=simple\n'
+        'After=network-online.target\nWants=network-online.target\n'
+        'StartLimitIntervalSec=5min\nStartLimitBurst=5\n\n'
+        '[Service]\nType=exec\nStandardInput=null\nTimeoutStartSec=60\n'
         f'Environment="HOME={unit_quote(str(home))}"\n'
-        f'ExecStart=/usr/bin/bash "{runner}"\n'
-        'ExecStop=-/usr/bin/tmux kill-session -t desktop-commander\n'
+        f'ExecStart=/usr/bin/bash "{runner}" --service\n'
+        f'ExecStartPost=/usr/bin/bash "{runner}" --readiness\n'
+        f'ExecStopPost=/usr/bin/bash "{runner}" --service-result\n'
+        # Codex handoffs can outlive the bridge and share its service cgroup.
+        'KillMode=process\n'
         'Restart=always\nRestartSec=15\n\n[Install]\nWantedBy=default.target\n'
     )
 
@@ -152,6 +156,7 @@ def install_service(path, desired):
             pending.unlink()
             os.fsync(directory)
             print('Service unit installed/updated; daemon reloaded.')
+    print('Before starting the service, run bootstrap/orchestration/update-desktop-commander.sh.')
     print('No service was started, stopped, restarted, or enabled.')
     print('When ready to disconnect/reconnect manually: systemctl --user restart desktop-commander.service')
     print('Optional boot/login activation: systemctl --user enable desktop-commander.service')

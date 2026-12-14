@@ -267,23 +267,29 @@ class QuotaRecoveryTests(unittest.TestCase):
         token = task_registry.start('project', 'test', pid=os.getpid())
         clock = [NOW]
         times = []
+        logs = []
         notices = []
 
         def sleep(seconds):
             clock[0] += seconds
+
+        def log(message):
+            times.append(clock[0] - NOW)
+            logs.append(message)
 
         with ExitStack() as stack:
             for name, function in dict(time=lambda: clock[0], monotonic=lambda: clock[0],
                                        sleep=sleep).items():
                 stack.enter_context(patch.object(quota_recovery.time, name, function))
             state = quota_recovery.wait(
-                token, NOW + 12000 - 60, lambda: 0,
+                token, NOW + 12005 - 60, lambda: 0,
                 lambda message, phase, code: notices.append(message),
-                lambda message: times.append(clock[0] - NOW),
-                lambda: self.assertEqual(clock[0] - NOW, 12000))
+                log, lambda: self.assertEqual(clock[0] - NOW, 12005))
         self.assertEqual(state, 'waiting')
-        self.assertEqual(times[:4], [3600, 5400, 7200, 8400])
-        self.assertEqual(times[-2:], [11400, 11700])
+        self.assertEqual(times[:4], [3600, 5400, 7200, 8405])
+        self.assertEqual(times[-2:], [11405, 11705])
+        self.assertEqual(logs[2], f'Codex quota wait | task: {token} | 1h 20m 5s remaining')
+        self.assertTrue(logs[-1].endswith('5m remaining'))
         self.assertEqual(len(notices), 1)
         self.assertIn('cancel-quota-wait.sh ' + token, notices[0])
         self.assertIsNone(task_registry.quota_wait(token, cancel=True))

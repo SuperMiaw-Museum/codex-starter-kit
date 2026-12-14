@@ -7,9 +7,11 @@ import signal
 import socket
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'bootstrap'
@@ -69,7 +71,8 @@ class BubblewrapRunnerTests(unittest.TestCase):
             f'Path({str(self.locks)!r})'))
         spec = importlib.util.spec_from_file_location('fixture_locking', locking)
         self.locking = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.locking)
+        with patch.object(sys, 'path', [str(locking.parent), *sys.path]):
+            spec.loader.exec_module(self.locking)
         self.runner = self.bundle / 'internal/run_codex.py'
         self.runner.write_text(self.runner.read_text().replace(
             '    sys.exit(main(sys.argv[1:]))', f'    LAUNCHER = {NPM!r}\n' + FACTORY))

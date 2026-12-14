@@ -234,7 +234,9 @@ them.
 - `!commit` suggests a commit subject for changes made or delegated in the
   current conversation and project since the previous suggestion. Git is
   optional verification, not the scope of the suggestion. Under NO_GIT it
-  uses non-Git evidence only. With no new changes, it repeats the previous
+  uses non-Git evidence only. It checks known delegated executions not yet
+  summarized before deciding whether new changes exist, retaining unresolved
+  executions across checkpoints. With no new changes, it repeats the previous
   subject if available. It never stages, commits, or pushes.
 - `!remaining` lists work and checks needed to finish the agreed scope.
 - `!go` works like conversational GO. Use it after ChatGPT has made one explicit,

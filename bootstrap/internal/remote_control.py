@@ -5,6 +5,7 @@ import subprocess
 import sys
 
 from agent_ancestry import eligible
+from desktop_commander import show_failures
 
 
 BOOTSTRAP = Path(__file__).resolve().parents[1]
@@ -31,6 +32,7 @@ def show_reminder():
     print(f'\n{accent}CODEX STARTER KIT · {version}{reset}\n', file=sys.stderr, flush=True)
     print(f'Remote Desktop Commander: {service_status("inactive") or "unknown"}',
           file=sys.stderr, flush=True)
+    show_failures(sys.stderr)
     try:
         subprocess.run([str(BOOTSTRAP / 'orchestration/manual-task.sh'), 'status'], stdout=sys.stderr)
     except OSError:

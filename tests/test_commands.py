@@ -56,3 +56,10 @@ class CommandsDocumentationTests(unittest.TestCase):
         ):
             with self.subTest(rule=rule):
                 self.assertIn(rule, section)
+
+    def test_commit_refreshes_unaccounted_delegated_executions(self):
+        section = SKILL.read_text().split('## !commit\n', 1)[1].split('## !remaining', 1)[0]
+        self.assertIn('refresh the status of known', section)
+        self.assertIn('Retain unresolved executions across checkpoints', section)
+        self.assertIn('successful exit status alone is not proof of changes', section)
+        self.assertLess(section.index('refresh the status'), section.index('return the previous subject'))

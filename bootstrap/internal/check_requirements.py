@@ -34,7 +34,7 @@ def main(profile):
     report(sys.version_info >= (3, 8), 'python3', 'available', 'Python 3.8 or newer is required')
     commands = ['bash', 'dirname']
     if profile in ('service', 'all'):
-        commands += ['tmux', 'node', 'npx', 'systemctl']
+        commands += ['node', 'npm', 'systemctl']
     if profile in ('tools', 'all'):
         commands += ['git', 'codex']
     for name in commands:
@@ -50,8 +50,6 @@ def main(profile):
 
     if profile in ('hook', 'service', 'all'):
         paths = ['/usr/bin/bash']
-        if profile in ('service', 'all'):
-            paths.append('/usr/bin/tmux')
         for path in paths:
             report(Path(path).is_file() and os.access(path, os.X_OK), path, 'executable',
                    'required by generated hook or unit')

@@ -22,6 +22,7 @@ import unittest
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'bootstrap'
+sys.path.insert(0, str(SOURCE / 'internal'))
 
 
 class TaskTests(unittest.TestCase):
@@ -701,6 +702,25 @@ class TaskTests(unittest.TestCase):
         ended = self.run_task('end', token, '0')
         self.assertEqual(ended.returncode, 0, ended.stderr)
         self.assertRegex(ended.stdout, rf'^{timestamp} 🤖 0 ✅ END ChatGPT \[{path}\] \(\d+s\)\n\Z')
+
+    def test_task_completion_formats_elapsed_time_for_manual_and_codex(self):
+        registry = self.registry_module()
+        for pid, elapsed, code, expected in (
+                (None, 208, 0, '✅ END ChatGPT [project] (3m 28s)'),
+                (os.getpid(), 3605, 7, '❌ ERROR Codex [project] duration: 1h 5s')):
+            with self.subTest(pid=pid, code=code):
+                with patch.object(registry.time, 'time', return_value=10000):
+                    token = registry.start('project', 'label', pid=pid)
+                self.assertEqual(self.state()[token]['started'], 10000)
+                notices = []
+                with patch.object(registry.time, 'time', return_value=10000 + elapsed):
+                    registry.end(token, code,
+                                 notify=lambda message, *args, **kwargs: notices.append(message))
+                suffix = f' | task: {token[:12]}' if pid else ''
+                self.assertEqual(len(notices), 1)
+                self.assertRegex(notices[0], r'^\[\d{2}:\d{2}:\d{2}\] ')
+                self.assertEqual(notices[0].split('] ', 1)[1], f'🤖 0 {expected}{suffix}')
+                self.assertEqual(self.state(), {})
 
     def test_manual_full_prompt_format(self):
         self.env['CODEX_STARTER_KIT_SHOW_FULL_PROMPT'] = '1'
@@ -1444,8 +1464,8 @@ class TaskTests(unittest.TestCase):
                 reminder = []
                 if setting == '1':
                     reminder = [r'Usage snapshot: \d+s ago',
-                                r'⏱️ Codex 5-hour: 75% remaining · resets in (?:1h|\d+m)',
-                                r'📅 Codex weekly: 50% remaining · resets in (?:2d|1d 23h \d+m)']
+                                r'⏱️ Codex 5-hour: 75% remaining · resets in (?:1h|59m(?: \d+s)?)',
+                                r'📅 Codex weekly: 50% remaining · resets in (?:48h|47h 59m(?: \d+s)?)']
                 self.assertRegex(
                     os.read(master, 4096).decode(),
                     rf'^{re.escape(start)}\r\n\a\x1b\[1;{color}m{notice}\x1b\[0m\r\n'
@@ -1549,6 +1569,10 @@ class TaskTests(unittest.TestCase):
         fresh = reminder(120)
         self.assertEqual(fresh[0], 'Usage snapshot: 2m ago')
         self.assertIn('75% remaining · resets in 58m', fresh[1])
+        precise = reminder(208)
+        self.assertEqual(precise[0], 'Usage snapshot: 3m 28s ago')
+        self.assertIn('75% remaining · resets in 56m 32s', precise[1])
+        self.assertIn('50% remaining · resets in 47h 56m 32s', precise[2])
         self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
         path.unlink()
         self.write_quota_session('2026/11/21/older.jsonl', [

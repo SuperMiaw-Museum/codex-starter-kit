@@ -28,7 +28,7 @@ class BootstrapTests(unittest.TestCase):
         self.bin.mkdir()
         self.calls = self.root / 'systemctl-calls'
         self.stub('systemctl', '[[ $* == "--user show-environment" ]] && exit 0; printf "%s\\n" "$*" >> "$CALLS"')
-        for name in ('tmux', 'node', 'npx'):
+        for name in ('tmux', 'node', 'npm'):
             self.stub(name, 'exit 0')
         self.env = dict(os.environ, HOME=str(self.home),
                         NVM_DIR=str(self.home / '.nvm'),
@@ -64,6 +64,26 @@ class BootstrapTests(unittest.TestCase):
         path = self.bin / name
         path.write_text('#!/bin/bash\n' + body + '\n')
         path.chmod(0o755)
+
+    def package_fixture(self, body='exit 0', version='1.2.3', prefix=None):
+        state = self.home / '.local/state/codex-starter-kit/desktop-commander'
+        prefix = prefix or state / 'releases' / version
+        modules = prefix / 'node_modules'
+        package = modules / '@wonderwhy-er/desktop-commander'
+        package.mkdir(parents=True, exist_ok=True)
+        (package / 'package.json').write_text(
+            '{"name":"@wonderwhy-er/desktop-commander","version":"' + version +
+            '","bin":{"desktop-commander":"cli"}}')
+        cli = package / 'cli'
+        cli.write_text('#!/bin/bash\n' + body + '\n')
+        cli.chmod(0o755)
+        bins = modules / '.bin'
+        bins.mkdir(exist_ok=True)
+        (bins / 'desktop-commander').unlink(missing_ok=True)
+        (bins / 'desktop-commander').symlink_to('../@wonderwhy-er/desktop-commander/cli')
+        if prefix == state / 'releases' / version:
+            (state / 'current').write_text(version + '\n')
+        return state
 
     def run_script(self, name, *args):
         return subprocess.run(['/bin/bash', str(self.bundle / name), *args],
@@ -118,12 +138,95 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn(b'COPY THIS PROMPT INTO CHATGPT', self.finish(self.automatic()))
         self.assertIn(b'COPY THIS PROMPT INTO CHATGPT', self.finish(self.automatic()))
 
+    def test_maintenance_stages_without_restarting_and_preserves_previous_release(self):
+        state = self.package_fixture('exit 23')
+        self.stub('tmux', 'exit 1')
+        fixture = self.root / 'candidate'
+        self.package_fixture('[[ $CI = true && $1 = remote ]] && ! read -r answer || exit 99; exit 24',
+                             version='1.2.4', prefix=fixture)
+        self.env.update(CANDIDATE=str(fixture), VERSION='1.2.4')
+        self.stub('npm', """
+            [[ $CI = true && ! -t 0 ]] || exit 98
+            ! read -r answer || exit 99
+            printf '%s\n' "$*" >> "$CALLS"
+            shift 4
+            case $1 in
+                view) printf '"%s"\n' "$VERSION" ;;
+                install)
+                    [[ $2 = --global=false && $3 = --prefix ]] || exit 97
+                    [[ $INSTALL_FAIL != yes ]] || exit 21
+                    cp -R "$CANDIDATE/node_modules" "$4/"
+                    ;;
+                *) exit 96 ;;
+            esac
+        """)
+        script = 'orchestration/update-desktop-commander.sh'
+        self.env['INSTALL_FAIL'] = 'yes'
+        failed = self.run_script(script)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual((state / 'current').read_text(), '1.2.3\n')
+        self.assertEqual(self.run_script('internal/desktop-commander.sh', '--service').returncode, 23)
+        self.assertIn('maintenance failure', self.run_script('remote-control.sh', '--show').stderr)
+
+        self.env['INSTALL_FAIL'] = 'no'
+        launcher = self.bundle / 'internal/desktop-commander.sh'
+        self.package_fixture('touch "$HOME/bridge-running"; exec /bin/sleep 20')
+        with subprocess.Popen(['/bin/bash', str(launcher), '--service'], env=self.env) as bridge:
+            try:
+                deadline = time.monotonic() + 5
+                while not (self.home / 'bridge-running').exists():
+                    self.assertIsNone(bridge.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                result = self.run_script(script)
+                self.assertIsNone(bridge.poll())
+            finally:
+                bridge.terminate()
+                bridge.wait(timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((state / 'current').read_text(), '1.2.4\n')
+        self.assertTrue((state / 'releases/1.2.3').is_dir())
+        self.assertFalse((state / 'maintenance-failure').exists())
+        self.assertEqual(self.run_script('internal/desktop-commander.sh', '--service').returncode, 24)
+        self.assertEqual(self.run_script(script).returncode, 0)
+        self.env['VERSION'] = '1.3.0-beta.1'
+        self.assertEqual(self.run_script(script).returncode, 1)
+        self.assertEqual((state / 'current').read_text(), '1.2.4\n')
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(sum(' install ' in line for line in calls), 2)
+        self.assertTrue(all(line.startswith('--yes --no-audit --no-fund --prefer-online ')
+                            or line == '--user is-active desktop-commander.service' for line in calls))
+
+    def test_missing_install_does_not_invoke_npm(self):
+        self.stub('npm', 'touch "$CALLS"; exit 99')
+        self.stub('tmux', 'exit 1')
+        result = self.run_script('internal/desktop-commander.sh', '--service')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('update-desktop-commander.sh', result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_configured_probe_and_persistent_service_failure(self):
+        wrapper = 'internal/desktop-commander.sh'
+        self.stub('probe', '[[ -e "$HOME/probed" ]] && exit 0; touch "$HOME/probed"; exit 1')
+        self.env['CODEX_STARTER_KIT_DESKTOP_COMMANDER_PROBE'] = str(self.bin / 'probe')
+        self.assertEqual(self.run_script(wrapper, '--readiness').returncode, 0)
+        self.assertTrue((self.home / 'probed').exists())
+        self.env['CODEX_STARTER_KIT_DESKTOP_COMMANDER_PROBE'] = 'relative'
+        self.assertEqual(self.run_script(wrapper, '--readiness').returncode, 1)
+        self.env.update(SERVICE_RESULT='exit-code', EXIT_CODE='exited', EXIT_STATUS='23')
+        self.assertEqual(self.run_script(wrapper, '--service-result').returncode, 0)
+        self.env['SERVICE_RESULT'] = 'success'
+        self.assertEqual(self.run_script(wrapper, '--service-result').returncode, 0)
+        result = self.run_script('remote-control.sh', '--show')
+        self.assertIn('service failure:', result.stderr)
+        self.assertIn('exit-code (exited 23)', result.stderr)
+
     def test_bridge_helper_loads_nvm_and_signals_exit(self):
         nvm = self.home / '.nvm'
         nvm.mkdir()
         (nvm / 'nvm.sh').write_text('export TEST_NVM_LOADED=yes\n')
         self.env['NVM_DIR'] = str(nvm)
-        self.stub('npx', '[[ $TEST_NVM_LOADED == yes ]] || exit 99; exit 23')
+        self.package_fixture('[[ $TEST_NVM_LOADED == yes ]] || exit 99; exit 23')
         self.stub('tmux', 'printf "%s\n" "$*" >> "$CALLS"')
         result = self.run_script('internal/desktop-commander.sh', '--inside-tmux')
         self.assertEqual(result.returncode, 23)
@@ -141,8 +244,8 @@ class BootstrapTests(unittest.TestCase):
         self.addCleanup(subprocess.run, [*client, 'kill-server'],
                         capture_output=True, timeout=5)
         self.stub('tmux', f'exec {shlex.join(client)} "$@"')
-        reached = self.root / 'fake-npx-ran'
-        self.stub('npx', f'printf ran > {shlex.quote(str(reached))}; exit 23')
+        reached = self.root / 'local-bridge-ran'
+        self.package_fixture(f'printf ran > {shlex.quote(str(reached))}; exit 23')
         result = subprocess.run(['/bin/bash', str(self.bundle / 'internal/desktop-commander.sh')],
                                 env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -153,7 +256,7 @@ class BootstrapTests(unittest.TestCase):
 
     def test_bridge_pane_forwards_termination_and_signals_waiter(self):
         ready = self.home / 'bridge-ready'
-        self.stub('npx', 'touch "$HOME/bridge-ready"; exec /bin/sleep 20')
+        self.package_fixture('touch "$HOME/bridge-ready"; exec /bin/sleep 20')
         self.stub('tmux', 'printf "%s\n" "$*" >> "$CALLS"')
         with subprocess.Popen(
             ['/bin/bash', str(self.bundle / 'internal/desktop-commander.sh'), '--inside-tmux'],
@@ -181,20 +284,20 @@ class BootstrapTests(unittest.TestCase):
         self.env['NVM_DIR'] = str(nvm)
         self.stub('systemctl', 'printf "inactive\\n"; exit 3')
         self.stub('tmux', '[[ $* == "has-session -t =desktop-commander" ]] || touch "$CALLS"; exit 1')
-        self.stub('npx', '[[ $TEST_NVM_LOADED == yes ]] || exit 99\n'
+        self.package_fixture('[[ $TEST_NVM_LOADED == yes ]] || exit 99\n'
                          'printf "bridge: %s\\n" "$*" >&2\nexit 23')
         result = self.run_script('remote-control.sh', '--once')
         self.assertEqual(result.returncode, 23)
         self.assertIn(f'Read "{self.bundle}/SYSTEM_PROMPT.md"', result.stderr)
         self.assertIn(f'CODEX STARTER KIT · {self.version}', result.stderr)
         self.assertLess(result.stderr.index('COPY THIS PROMPT INTO CHATGPT'),
-                        result.stderr.index('bridge: @wonderwhy-er/desktop-commander@latest remote'))
-        self.assertEqual(list(self.home.iterdir()), [nvm])
+                        result.stderr.index('bridge: remote'))
+        self.assertCountEqual(self.home.iterdir(), [nvm, self.home / '.local'])
         self.assertFalse(self.state.exists())
         self.assertFalse(self.calls.exists())
 
     def test_one_shot_rejects_running_bridge(self):
-        self.stub('npx', 'touch "$CALLS"; exit 99')
+        self.package_fixture('touch "$CALLS"; exit 99')
         for status in ('active', 'activating', 'deactivating'):
             with self.subTest(status=status):
                 self.stub('systemctl', f'echo {status}; exit 3')
@@ -208,7 +311,6 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
     def test_one_shot_rejects_locked_checkout_without_creating_state(self):
-        self.stub('npx', 'touch "$CALLS"; exit 99')
         directory = os.open(self.bundle, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(directory, fcntl.LOCK_EX)
@@ -216,14 +318,14 @@ class BootstrapTests(unittest.TestCase):
         finally:
             os.close(directory)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('one-shot bridge may already be starting or running', result.stderr)
+        self.assertIn('Desktop Commander bridge may already be starting or running', result.stderr)
         self.assertFalse(self.calls.exists())
         self.assertFalse(self.state.exists())
 
     def test_foreground_holds_lock_through_exec_and_releases_on_interrupt(self):
         self.stub('systemctl', 'exit 3')
         self.stub('tmux', 'exit 1')
-        self.stub('npx', 'echo "$$" > "$CALLS"; exec /bin/sleep 20')
+        self.package_fixture('echo "$$" > "$CALLS"; exec /bin/sleep 20')
         with subprocess.Popen(
             ['/bin/bash', str(self.bundle / 'remote-control.sh'), '--once'],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
@@ -238,6 +340,9 @@ class BootstrapTests(unittest.TestCase):
                 blocked = self.run_script('remote-control.sh', '--once')
                 self.assertEqual(blocked.returncode, 1)
                 self.assertIn('Could not lock this checkout', blocked.stderr)
+                service = self.run_script('internal/desktop-commander.sh', '--service')
+                self.assertEqual(service.returncode, 1)
+                self.assertIn('Could not lock this checkout', service.stderr)
                 bridge.send_signal(signal.SIGINT)
                 bridge.communicate(timeout=5)
                 self.assertEqual(bridge.returncode, -signal.SIGINT)
@@ -245,7 +350,7 @@ class BootstrapTests(unittest.TestCase):
                 if bridge.poll() is None:
                     bridge.kill()
                     bridge.communicate(timeout=5)
-        self.stub('npx', 'exit 23')
+        self.package_fixture('exit 23')
         self.assertEqual(self.run_script('remote-control.sh', '--once').returncode, 23)
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is required for the service integration test')
@@ -254,7 +359,7 @@ class BootstrapTests(unittest.TestCase):
         socket = self.root / 'tmux.sock'
         self.env.update(TEST_TMUX=tmux, TEST_SOCKET=str(socket))
         self.stub('tmux', 'exec "$TEST_TMUX" -S "$TEST_SOCKET" -f /dev/null "$@"')
-        self.stub('npx', 'printf "%s\n" "$*" > "$CALLS"; exit 23')
+        self.package_fixture('printf "%s\n" "$*" > "$CALLS"; exit 23')
         self.addCleanup(subprocess.run, [tmux, '-S', str(socket), 'kill-server'],
                         capture_output=True, timeout=5)
         result = subprocess.run(
@@ -262,7 +367,7 @@ class BootstrapTests(unittest.TestCase):
             env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '')
-        self.assertEqual(self.calls.read_text(), '@wonderwhy-er/desktop-commander@latest remote\n')
+        self.assertEqual(self.calls.read_text(), 'remote\n')
 
     def test_invalid_remote_usage_and_standalone_ancestry(self):
         for args in (('--once', 'extra'), ('--unknown',)):
@@ -416,7 +521,7 @@ class BootstrapTests(unittest.TestCase):
         isolated.mkdir()
         for name in ('bash', 'dirname', 'python3'):
             (isolated / name).symlink_to(shutil.which(name))
-        for name in ('tmux', 'node', 'npx', 'systemctl'):
+        for name in ('node', 'npm', 'systemctl'):
             (isolated / name).symlink_to(self.bin / name)
         self.env['PATH'] = str(isolated)
         result = self.run_script('check-requirements.sh', 'service')
@@ -537,6 +642,12 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(self.calls.read_text(), '--user daemon-reload\n' * 2)
         self.assertEqual(list(self.home.iterdir()), [self.home / '.config'])
         self.assertIn('Restart=always', unit.read_text())
+        self.assertIn('StartLimitBurst=5', unit.read_text())
+        self.assertIn('KillMode=process', unit.read_text())
+        self.assertIn('--service\n', unit.read_text())
+        self.assertIn('--readiness\n', unit.read_text())
+        self.assertIn('--service-result\n', unit.read_text())
+        self.assertNotIn('npm', unit.read_text())
         self.assertIn('checkout with spaces', unit.read_text())
 
 

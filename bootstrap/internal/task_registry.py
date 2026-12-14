@@ -11,6 +11,8 @@ import stat
 import tempfile
 import time
 
+from duration import format_duration
+
 # A fixed per-user path shares counts across checkouts and remote sessions.
 ROOT = Path('/tmp') / f'codex-starter-kit-tasks-{os.getuid()}'
 TTL = 24 * 60 * 60
@@ -265,14 +267,15 @@ def end(token, code, *, metadata=None, quota_enabled=False, notify=None, codex_c
         # Preserve the END target long enough to finish it, even if stale.
         task = state.pop(token)
         state = {key: value for key, value in state.items() if not stale(value)}
-        duration = max(0, int(time.time() - task['started']))
+        elapsed = max(0, int(time.time() - task['started']))
         save(directory, state)
         if notify is not None:
+            duration = format_duration(elapsed)
             marker = '✅ END' if code == 0 else '❌ ERROR'
             if task['mode'] == 'Codex':
-                suffix = ' ' + ' | '.join([f'duration: {duration}s', f'task: {token[:12]}', *fields])
+                suffix = ' ' + ' | '.join([f'duration: {duration}', f'task: {token[:12]}', *fields])
             else:
-                suffix = f' ({duration}s)'
+                suffix = f' ({duration})'
             reminder = ()
             if quota_enabled and task['mode'] == 'Codex':
                 reminder = ('Codex usage: unavailable',)

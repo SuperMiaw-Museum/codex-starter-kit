@@ -13,6 +13,8 @@ import time
 import uuid
 import unicodedata
 
+from duration import format_duration
+
 
 LOCK_ROOT = Path('/tmp') / f'codex-starter-kit-project-locks-{os.getuid()}'
 BUSY_EXIT = 75
@@ -34,7 +36,7 @@ class AdmissionTimeout(ProjectBusy):
     """The internal resource admission mutex stayed busy past its deadline."""
 
     def __init__(self):
-        super().__init__(f'resource admission timeout after {ADMISSION_TIMEOUT} seconds')
+        super().__init__(f'resource admission timeout after {format_duration(ADMISSION_TIMEOUT)}')
 
 
 class ProjectUnknown(Exception):

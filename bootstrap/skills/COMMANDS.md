@@ -67,7 +67,17 @@ but must not define the scope. Exclude unrelated changes, including changes
 from other conversations or concurrent agents. Under NO_GIT, use non-Git
 evidence only; the command remains available.
 
-If no new changes have occurred, return the previous subject for that project
+Before deciding whether new changes exist, refresh the status of known
+delegated executions in this conversation and project whose changes have not
+yet been summarized, using supported read-only task and batch interfaces.
+Inspect available results and relevant files to establish actual changes;
+successful exit status alone is not proof of changes. Include newly verified
+changes from earlier launches even if they completed after a checkpoint.
+Retain unresolved executions across checkpoints until their changes can be
+accounted for. If status or results cannot be verified, report that limitation
+rather than assuming no new changes. Do not poll automatically.
+
+Only after this verification, if no new changes have occurred, return the previous subject for that project
 without advancing the checkpoint. If there is no previous subject or evidence
 is insufficient, report the limitation rather than inventing changes. Advance
 the checkpoint only after producing a subject for new changes. A suggestion
