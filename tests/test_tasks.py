@@ -1422,13 +1422,14 @@ class TaskTests(unittest.TestCase):
             with patch.object(module.time, 'time', return_value=epoch + offset):
                 return module.quota_reminder(home, cache)
 
+        self.assertIn('50% remaining · resets in 2d', reminder(0)[2])
         fresh = reminder(120)
         self.assertEqual(fresh[0], 'Usage snapshot: 2m ago')
         self.assertIn('75% remaining · resets in 58m', fresh[1])
         precise = reminder(208)
         self.assertEqual(precise[0], 'Usage snapshot: 3m 28s ago')
         self.assertIn('75% remaining · resets in 56m 32s', precise[1])
-        self.assertIn('50% remaining · resets in 47h 56m 32s', precise[2])
+        self.assertIn('50% remaining · resets in 1d 23h', precise[2])
         self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
         path.unlink()
         self.write_quota_session('2026/11/21/older.jsonl', [

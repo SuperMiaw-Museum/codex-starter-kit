@@ -2,8 +2,12 @@
 
 
 def format_duration(seconds: int) -> str:
-    """Render non-negative seconds in hours, minutes, and seconds."""
-    hours, remainder = divmod(seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    parts = ((hours, 'h'), (minutes, 'm'), (seconds, 's'))
-    return ' '.join(f'{amount}{unit}' for amount, unit in parts if amount) or '0s'
+    """Show at most the two largest nonzero units without rounding."""
+    parts = []
+    for size, unit in ((86400, 'd'), (3600, 'h'), (60, 'm'), (1, 's')):
+        amount, seconds = divmod(seconds, size)
+        if amount:
+            parts.append(f'{amount}{unit}')
+            if len(parts) == 2:
+                break
+    return ' '.join(parts) or '0s'

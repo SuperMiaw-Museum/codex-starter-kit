@@ -167,7 +167,7 @@ class QuotaRecoveryTests(unittest.TestCase):
         self.assertEqual(state, 'waiting')
         self.assertEqual(times[:4], [3600, 5400, 7200, 8405])
         self.assertEqual(times[-2:], [11405, 11705])
-        self.assertEqual(logs[2], f'Codex quota wait | task: {token} | 1h 20m 5s remaining')
+        self.assertEqual(logs[2], f'Codex quota wait | task: {token} | 1h 20m remaining')
         self.assertTrue(logs[-1].endswith('5m remaining'))
         self.assertEqual(len(notices), 1)
         self.assertIn('cancel-quota-wait.sh ' + token, notices[0])

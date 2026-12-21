@@ -17,8 +17,10 @@ class DurationTests(unittest.TestCase):
         for seconds, expected in (
                 (0, '0s'), (59, '59s'), (60, '1m'), (61, '1m 1s'),
                 (208, '3m 28s'), (3599, '59m 59s'), (3600, '1h'),
-                (3605, '1h 5s'), (3660, '1h 1m'), (3661, '1h 1m 1s'),
-                (172800, '48h')):
+                (3605, '1h 5s'), (3660, '1h 1m'), (3661, '1h 1m'),
+                (86399, '23h 59m'), (86400, '1d'), (86401, '1d 1s'),
+                (86461, '1d 1m'), (90061, '1d 1h'), (172800, '2d'),
+                (604799, '6d 23h'), (604800, '7d')):
             with self.subTest(seconds=seconds):
                 self.assertEqual(format_duration(seconds), expected)
 
