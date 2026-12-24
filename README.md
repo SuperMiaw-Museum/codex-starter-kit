@@ -1,3 +1,8 @@
+> This project is no longer maintained and has been superseded by
+> [few-chat2agent](https://github.com/FewFewSoft/few-chat2agent).
+>
+> Existing versions remain available for historical reference.
+
 # codex-starter-kit
 
 A lightweight workflow for agentic coding in an isolated Linux VM.
